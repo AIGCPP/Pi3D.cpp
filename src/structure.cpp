@@ -17,6 +17,7 @@ namespace pi3d {
 namespace {
 constexpr int structure_size = structure_tokens * 32;
 constexpr std::size_t mib = 1u << 20;
+constexpr std::size_t blas_workspace = 4 * mib;
 using Bytes = std::byte;
 
 // Buffer aliases reflect execution order: QKV and the expanded MLP never coexist.
@@ -30,7 +31,7 @@ struct Plan {
     }
     Slot floats(std::size_t count) { return reserve(count * sizeof(float)); }
     Slot state, norm, result, wide, mod, local_mod;
-    Slot shared, context, projection, xyz, texture_input, scratch, layers;
+    Slot shared, context, projection, xyz, texture_input, scratch, workspace, layers;
     std::size_t stride;
     int slots;
 
@@ -52,6 +53,9 @@ struct Plan {
         scratch = reserve(std::max(
             {attention_workspace(rows, rows), attention_workspace(rows, model.context_tokens),
              linear_workspace(rows, expansion), linear_workspace(model.context_tokens, feature_width)}));
+        // A single stream reuses this aligned region across the entire sampling pass.
+        // Keep cuBLAS work memory inside the budget instead of borrowing from its shared pool.
+        workspace = reserve(blas_workspace);
         stride = model.layers.front().pack.bytes;
         if (bytes + stride > limit)
             throw std::runtime_error("flow inference needs at least " +
@@ -187,6 +191,7 @@ class Flow {
         : model(m), tokens(m.stage == Stage::structure ? structure_tokens : static_cast<int>(cells.size())),
           plan(m, tokens, available(budget)), memory(allocate(plan.bytes)),
           staging(std::make_unique_for_overwrite<Bytes[]>(std::max(m.shared.bytes, plan.stride))) {
+        check(cublasSetWorkspace(blas.handle, ptr(plan.workspace), blas_workspace));
         std::cerr << (m.pixal ? "Pixal3D" : "TRELLIS.2") << ": " << plan.slots << '/' << blocks
                   << " block slots, " << (plan.bytes + mib - 1) / mib << " MiB arena\n";
         auto load = [&](Slot slot, std::span<const float> data, std::size_t count, const char* name) {

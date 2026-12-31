@@ -27,21 +27,32 @@ void check(cudaError_t status, const char* operation) {
 }
 
 void check(cublasStatus_t status, const char* operation) {
-    if (status != CUBLAS_STATUS_SUCCESS)
-        throw std::runtime_error(std::string(operation) + ": " + cublasGetStatusString(status));
+    if (status == CUBLAS_STATUS_SUCCESS) return;
+    const auto pending = cudaGetLastError();
+    std::string error =
+        std::string(operation) + ": " + cublasGetStatusName(status) + ": " + cublasGetStatusString(status);
+    if (pending != cudaSuccess) error += std::string("; CUDA: ") + cudaGetErrorString(pending);
+    throw std::runtime_error(error);
 }
 
-// Tile only Q so every softmax sees all keys. Keep the dense model's original
-// GEMM shapes, but allow up to 64 MiB for longer rows (128 queries at 10k keys).
-int tile_rows(int queries, int keys) {
+struct Tile {
+    int rows, batch, pitch;
+};
+
+// Trade parallel heads for more queries per K/V read on long sparse sequences.
+// Align the row starts without padding the keys seen by either GEMM or softmax.
+Tile layout(int queries, int keys) {
     if (queries < 1 || queries > max_tokens || keys < 1 || keys > max_tokens)
         throw std::invalid_argument("attention requires 1..65536 query and context tokens");
     constexpr int max_scores = (64 * 1024 * 1024) / (heads * sizeof(float));
     const int capacity = keys <= dense_tokens ? 1024 * 1024 : max_scores;
+    const bool grouped = keys > 8192 && queries >= 256;
+    const int pitch = grouped ? (keys + 31) & ~31 : keys;
+    const int batch = grouped ? 2 : heads;
     int rows = max_tokens;
-    while (rows > capacity / keys)
+    while (rows > capacity / pitch)
         rows /= 2;
-    return std::min(rows, queries);
+    return {std::min(rows * (heads / batch), queries), batch, pitch};
 }
 
 __device__ void rotate(float& x, float& y, int token, int pair, const int* xyz) {
@@ -82,11 +93,11 @@ __global__ void prepare(float* data, int pitch, const float* gamma, bool rotary,
 }
 
 // Keep one complete row in registers across both reductions.
-template <int Items> __global__ void softmax(float* scores, int keys) {
+template <int Items> __global__ void softmax(float* scores, int keys, int pitch) {
     using Reduce = cub::BlockReduce<float, threads>;
     __shared__ Reduce::TempStorage storage;
     __shared__ float peak, reciprocal;
-    float* row = scores + blockIdx.x * keys;
+    float* row = scores + blockIdx.x * pitch;
     float values[Items];
 #pragma unroll
     for (int i = 0; i < Items; ++i) {
@@ -111,11 +122,11 @@ template <int Items> __global__ void softmax(float* scores, int keys) {
 
 // Very long rows cannot fit in registers. Reuse the score tile for the
 // unnormalized exponentials rather than allocating a second matrix.
-__global__ void softmax_long(float* scores, int keys) {
+__global__ void softmax_long(float* scores, int keys, int pitch) {
     using Reduce = cub::BlockReduce<float, threads>;
     __shared__ Reduce::TempStorage storage;
     __shared__ float peak, reciprocal;
-    float* row = scores + blockIdx.x * keys;
+    float* row = scores + blockIdx.x * pitch;
     float high = -CUDART_INF_F;
     for (int j = threadIdx.x; j < keys; j += threads)
         high = fmaxf(high, row[j]);
@@ -138,12 +149,13 @@ __global__ void softmax_long(float* scores, int keys) {
 } // namespace
 
 std::size_t attention_workspace(int query_tokens, int context_tokens) {
-    return sizeof(float) * heads * tile_rows(query_tokens, context_tokens) * context_tokens;
+    const auto [rows, batch, pitch] = layout(query_tokens, context_tokens);
+    return sizeof(float) * batch * rows * pitch;
 }
 
 void attention(cublasHandle_t handle, float* query, float* key_value, int query_tokens, int context_tokens,
                const int* xyz, const float* gamma_q, const float* gamma_k, float* out, void* scratch) {
-    const int tile = tile_rows(query_tokens, context_tokens);
+    const auto [tile, batch, pitch] = layout(query_tokens, context_tokens);
     const bool self = key_value == nullptr;
     if (self && query_tokens != context_tokens)
         throw std::invalid_argument("self-attention requires equal query and context lengths");
@@ -164,32 +176,35 @@ void attention(cublasHandle_t handle, float* query, float* key_value, int query_
 
     const float scale = 1.0f / std::sqrt(float(dim));
     const float zero = 0.0f, one = 1.0f;
-    for (int start = 0; start < query_tokens; start += tile) {
-        const int rows = std::min(tile, query_tokens - start);
-        const int score_stride = rows * context_tokens;
-        // Column-major views: K^T Q gives [keys,rows] per head. The batch
-        // stride steps between heads, the leading dimensions between tokens.
-        check(cublasSgemmStridedBatched(handle, CUBLAS_OP_T, CUBLAS_OP_N, context_tokens, rows, dim, &scale,
-                                        key, kv_pitch, dim, query + start * q_pitch, q_pitch, dim, &zero,
-                                        scores, context_tokens, score_stride, heads),
-              "attention scores");
-        if (context_tokens <= threads)
-            softmax<1><<<rows * heads, threads, 0, stream>>>(scores, context_tokens);
-        else if (context_tokens <= 4 * threads)
-            softmax<4><<<rows * heads, threads, 0, stream>>>(scores, context_tokens);
-        else if (context_tokens <= 16 * threads)
-            softmax<16><<<rows * heads, threads, 0, stream>>>(scores, context_tokens);
-        else if (context_tokens <= 32 * threads)
-            softmax<32><<<rows * heads, threads, 0, stream>>>(scores, context_tokens);
-        else if (context_tokens <= 64 * threads)
-            softmax<64><<<rows * heads, threads, 0, stream>>>(scores, context_tokens);
-        else
-            softmax_long<<<rows * heads, threads, 0, stream>>>(scores, context_tokens);
-        check(cudaGetLastError(), "attention softmax");
-        check(cublasSgemmStridedBatched(handle, CUBLAS_OP_N, CUBLAS_OP_N, dim, rows, context_tokens, &one,
-                                        value, kv_pitch, dim, scores, context_tokens, score_stride, &zero,
-                                        out + start * width, width, dim, heads),
-              "attention values");
+    for (int offset = 0; offset < width; offset += batch * dim) {
+        for (int start = 0; start < query_tokens; start += tile) {
+            const int rows = std::min(tile, query_tokens - start);
+            const int score_stride = rows * pitch;
+            // Column-major views: K^T Q gives [keys,rows] per head. The batch
+            // stride steps between heads, the leading dimensions between tokens.
+            check(cublasSgemmStridedBatched(handle, CUBLAS_OP_T, CUBLAS_OP_N, context_tokens, rows, dim,
+                                            &scale, key + offset, kv_pitch, dim,
+                                            query + start * q_pitch + offset, q_pitch, dim, &zero, scores,
+                                            pitch, score_stride, batch),
+                  "attention scores");
+            if (context_tokens <= threads)
+                softmax<1><<<rows * batch, threads, 0, stream>>>(scores, context_tokens, pitch);
+            else if (context_tokens <= 4 * threads)
+                softmax<4><<<rows * batch, threads, 0, stream>>>(scores, context_tokens, pitch);
+            else if (context_tokens <= 16 * threads)
+                softmax<16><<<rows * batch, threads, 0, stream>>>(scores, context_tokens, pitch);
+            else if (context_tokens <= 32 * threads)
+                softmax<32><<<rows * batch, threads, 0, stream>>>(scores, context_tokens, pitch);
+            else if (context_tokens <= 64 * threads)
+                softmax<64><<<rows * batch, threads, 0, stream>>>(scores, context_tokens, pitch);
+            else
+                softmax_long<<<rows * batch, threads, 0, stream>>>(scores, context_tokens, pitch);
+            check(cudaGetLastError(), "attention softmax");
+            check(cublasSgemmStridedBatched(handle, CUBLAS_OP_N, CUBLAS_OP_N, dim, rows, context_tokens, &one,
+                                            value + offset, kv_pitch, dim, scores, pitch, score_stride, &zero,
+                                            out + start * width + offset, width, dim, batch),
+                  "attention values");
+        }
     }
 }
 
