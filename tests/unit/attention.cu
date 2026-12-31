@@ -139,7 +139,7 @@ void compare_cross_workspaces(cublasHandle_t handle) {
     };
     auto compact = attend(pi3d::attention_workspace(queries, keys) / sizeof(float));
     auto larger = attend(expanded);
-    for (int token : {0, 255, 256, 1535, 1536, queries - 2, queries - 1}) {
+    for (int token : {0, 255, 256, 383, 384, 1535, 1536, 1919, 1920, queries - 2, queries - 1}) {
         std::array<float, width> a, b;
         check(cudaMemcpy(a.data(), compact.get() + token * width, width * sizeof(float),
                          cudaMemcpyDeviceToHost));
@@ -241,8 +241,12 @@ void run(cublasHandle_t handle, int queries, int keys, bool self) {
     for (auto [token, h] : probes)
         if (token < queries) probe(token, h);
     if (expanded) {
-        // 8193 keys padded to 8224 fit 27 chunks of 128 queries per head pair.
+        // Both expanded cases fit 27 chunks of 128 queries per head pair.
         constexpr int tile = 27 * 128;
+        probe(127, 0);
+        probe(128, 1);
+        probe(queries - 129, 10);
+        probe(queries - 128, 11);
         probe(tile - 1, 1);
         probe(tile, 0);
         probe(2 * tile - 1, 10);
@@ -274,6 +278,8 @@ int main() {
         run(handle, 2049, 2049, true);
         run(handle, 4101, 4101, true);
         run(handle, 8193, 8193, true);
+        run(handle, 10241, 10241, true); // One query left after complete 128-row panels.
+        run(handle, 259, 1029, false);
         run(handle, 259, 4101, false);
         compare_cross_workspaces(handle);
         run(handle, 3, 9999, false);
