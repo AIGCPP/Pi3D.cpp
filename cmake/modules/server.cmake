@@ -1,0 +1,16 @@
+# These clients only see the installed C interface, never the internal C++ targets.
+add_executable(pi3d-server tools/server/main.cpp)
+target_link_libraries(pi3d-server PRIVATE Pi3D::pi3d nlohmann_json::nlohmann_json Threads::Threads)
+add_executable(pi3d_example_c examples/c/minimal.c)
+target_compile_features(pi3d_example_c PRIVATE c_std_99)
+target_link_libraries(pi3d_example_c PRIVATE Pi3D::pi3d)
+
+if(BUILD_TESTING)
+  find_package(Python3 COMPONENTS Interpreter REQUIRED)
+  add_executable(test_abi tests/c/abi.c)
+  target_link_libraries(test_abi PRIVATE Pi3D::pi3d)
+  add_test(NAME abi COMMAND test_abi)
+  add_test(NAME example_c COMMAND pi3d_example_c --version)
+  add_test(NAME sidecar COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/server/protocol.py $<TARGET_FILE:pi3d-server>)
+  add_test(NAME cli COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/cli/smoke.py $<TARGET_FILE:pi3d>)
+endif()

@@ -13,14 +13,17 @@
         "BUILD_TESTING": "ON"
       }
     },
+    { "name": "dev", "inherits": "linux-release", "cacheVariables": { "CMAKE_CUDA_ARCHITECTURES": "89", "PI3D_BUNDLE_CUDA": "OFF" } },
     { "name": "linux-cuda12", "inherits": "linux-release", "cacheVariables": { "PI3D_CUDA_MAJOR": "12" } },
     { "name": "linux-cuda13", "inherits": "linux-release", "cacheVariables": { "PI3D_CUDA_MAJOR": "13" } }
   ],
   "buildPresets": [
+    { "name": "dev", "configurePreset": "dev" },
     { "name": "linux-cuda12", "configurePreset": "linux-cuda12" },
     { "name": "linux-cuda13", "configurePreset": "linux-cuda13" }
   ],
   "testPresets": [
+    { "name": "dev", "configurePreset": "dev", "output": { "outputOnFailure": true } },
     { "name": "linux-cuda12", "configurePreset": "linux-cuda12", "filter": { "exclude": { "label": "gpu" } }, "output": { "outputOnFailure": true } },
     { "name": "linux-cuda13", "configurePreset": "linux-cuda13", "filter": { "exclude": { "label": "gpu" } }, "output": { "outputOnFailure": true } }
   ]

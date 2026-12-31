@@ -1,0 +1,344 @@
+#include "geometry/geometry.hpp"
+#include "kernels/ops.hpp"
+#include "kernels/vae_ops.hpp"
+
+#include <algorithm>
+#include <array>
+#include <bit>
+#include <cmath>
+#include <cstdint>
+#include <cuda_runtime.h>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <random>
+#include <span>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+#include <nlohmann/json.hpp>
+
+namespace {
+namespace fs = std::filesystem;
+using pi3d::Cell;
+using pi3d::check;
+using pi3d::VaeOps;
+constexpr int ci = 2, co = 3;
+constexpr std::array conv_bias{.5f, -1.f, .125f};
+constexpr std::array gain{.5f, -1.25f, 2.f};
+constexpr std::array shift{.125f, .75f, -.5f};
+constexpr std::array matrix{.5f, -1.f, .25f, .125f, .375f, 1.f};
+constexpr std::array linear_bias{-.75f, .5f};
+constexpr std::array mlp_up{.5f, -.25f, 1.f,  -1.f, .125f, .5f,   -.25f, .75f,
+                            1.f, .125f, -.5f, 1.f,  .5f,   -.75f, 1.f,   .5f};
+constexpr std::array mlp_bias{.5f, -1.f, .625f, -.25f, .25f, .125f, -.375f, .375f};
+constexpr std::array mlp_down{.5f,  -.25f, .25f,   .125f, -.375f, 1.f,   .5f,   -.125f,
+                              -.5f, 1.f,   -.125f, .5f,   .25f,   -.25f, .125f, .25f};
+constexpr int parent_width = 128, packed_width = 4 * parent_width;
+
+struct TempDir {
+    fs::path path;
+    TempDir() {
+        std::random_device rng;
+        do {
+            path = fs::temp_directory_path() / ("pi3d-vae-" + std::to_string(rng()));
+        } while (!fs::create_directory(path));
+    }
+    ~TempDir() {
+        std::error_code ec;
+        fs::remove_all(path, ec);
+    }
+};
+
+float coefficient(int out, int in, int dx, int dy, int dz) {
+    return ((13 * out + 11 * in + 7 * dx + 3 * dy + 17 * dz + 31) % 31 - 15) / 16.f;
+}
+
+void fixture(const fs::path& path) {
+    nlohmann::json header;
+    std::vector<std::uint16_t> data;
+    auto tensor = [&](const char* name, std::vector<int> shape, std::span<const float> values) {
+        const auto start = data.size() * 2;
+        // All fixture parameters are exactly representable in BF16.
+        for (float v : values)
+            data.push_back(static_cast<std::uint16_t>(std::bit_cast<std::uint32_t>(v) >> 16));
+        header[name] = {{"dtype", "BF16"}, {"shape", shape}, {"data_offsets", {start, data.size() * 2}}};
+    };
+    std::vector<float> dense(co * ci * 27), sparse(co * ci * 27);
+    for (int o = 0; o < co; ++o)
+        for (int c = 0; c < ci; ++c)
+            for (int k = 0; k < 27; ++k) {
+                const float w = coefficient(o, c, k / 9 - 1, k / 3 % 3 - 1, k % 3 - 1);
+                dense[(o * ci + c) * 27 + k] = w;
+                sparse[(o * 27 + k) * ci + c] = w;
+            }
+    tensor("grid.weight", {co, ci, 3, 3, 3}, dense);
+    tensor("grid.bias", {co}, conv_bias);
+    tensor("subm.weight", {co, 3, 3, 3, ci}, sparse);
+    tensor("subm.bias", {co}, conv_bias);
+    tensor("norm.weight", {co}, gain);
+    tensor("norm.bias", {co}, shift);
+    tensor("linear.weight", {ci, co}, matrix);
+    tensor("linear.bias", {ci}, linear_bias);
+    tensor("mlp.0.weight", {8, 2}, mlp_up);
+    tensor("mlp.0.bias", {8}, mlp_bias);
+    tensor("mlp.2.weight", {2, 8}, mlp_down);
+    tensor("mlp.2.bias", {2}, linear_bias);
+
+    std::vector<float> packed(packed_width * 27 * parent_width), bias(packed_width);
+    for (int o = 0; o < packed_width; ++o) {
+        const int bit = o / (parent_width / 2), channel = o % parent_width;
+        packed[(o * 27 + 13) * parent_width + channel] = 1.f;
+        packed[(o * 27 + bit) * parent_width + parent_width - 1 - channel] = -.5f;
+        bias[o] = bit / 16.f;
+    }
+    tensor("expand.weight", {packed_width, 3, 3, 3, parent_width}, packed);
+    tensor("expand.bias", {packed_width}, bias);
+    auto text = header.dump();
+    text.append((8 - text.size() % 8) % 8, ' ');
+    const std::uint64_t n = text.size();
+    std::ofstream file(path, std::ios::binary);
+    file.exceptions(std::ios::badbit | std::ios::failbit);
+    file.write(reinterpret_cast<const char*>(&n), sizeof(n));
+    file << text;
+    file.write(reinterpret_cast<const char*>(data.data()), data.size() * sizeof(std::uint16_t));
+    file.close();
+}
+
+template <class T> auto upload(VaeOps& ops, const std::vector<T>& x) {
+    auto p = ops.allocate<T>(x.size());
+    if (!x.empty()) check(cudaMemcpy(p.get(), x.data(), x.size() * sizeof(T), cudaMemcpyHostToDevice));
+    return p;
+}
+
+void compare(const std::string& name, const float* device, const std::vector<double>& expected) {
+    std::vector<float> actual(expected.size());
+    check(cudaMemcpy(actual.data(), device, actual.size() * sizeof(float), cudaMemcpyDeviceToHost));
+    for (std::size_t i = 0; i < expected.size(); ++i) {
+        if (!std::isfinite(actual[i]) ||
+            std::abs(actual[i] - expected[i]) > 2e-6 * (1 + std::abs(expected[i])))
+            throw std::runtime_error(name + "[" + std::to_string(i) + "]: expected " +
+                                     std::to_string(expected[i]) + ", got " + std::to_string(actual[i]));
+    }
+}
+
+std::vector<int> neighborhood(const std::vector<Cell>& cells) {
+    std::vector<int> map;
+    for (auto [x, y, z] : cells)
+        for (int a = x - 1; a <= x + 1; ++a)
+            for (int b = y - 1; b <= y + 1; ++b)
+                for (int c = z - 1; c <= z + 1; ++c) {
+                    auto pos = std::find(cells.begin(), cells.end(), Cell{a, b, c});
+                    map.push_back(pos == cells.end() ? -1 : static_cast<int>(pos - cells.begin()));
+                }
+    return map;
+}
+
+void convolution(const pi3d::Weights& weights, bool sparse) {
+    std::vector<Cell> cells;
+    std::vector<int> map;
+    if (sparse) {
+        cells = {{2, 1, 0}, {2, 0, 1}, {2, 1, 1}, {0, 1, 0}, {1, 1, 1},
+                 {0, 2, 1}, {2, 2, 1}, {1, 0, 2}, {0, 1, 2}};
+        map = neighborhood(cells);
+    } else {
+        for (int x = 0; x < 3; ++x)
+            for (int y = 0; y < 3; ++y)
+                for (int z = 0; z < 3; ++z)
+                    cells.push_back({x, y, z});
+    }
+    const int rows = static_cast<int>(cells.size());
+    std::vector<float> x(rows * ci);
+    for (int i = 0; i < rows * ci; ++i)
+        x[i] = (i * 19 % 37 - 18) / 8.f;
+    // Sum directly over occupied positions, independent of patch layout and the neighbor map.
+    std::vector<double> expected;
+    for (auto p : cells) {
+        for (int o = 0; o < co; ++o) {
+            double sum = conv_bias[o];
+            for (int r = 0; r < rows; ++r) {
+                const int a = cells[r].x - p.x, b = cells[r].y - p.y, c = cells[r].z - p.z;
+                if (std::abs(a) > 1 || std::abs(b) > 1 || std::abs(c) > 1) continue;
+                for (int j = 0; j < ci; ++j)
+                    sum += x[r * ci + j] * coefficient(o, j, a, b, c);
+            }
+            expected.push_back(sum);
+        }
+    }
+    // Leave room for only four patches; both cases have a partial final tile.
+    const auto bytes = (rows * (ci + co) + co * (27 * ci + 1) + 4 * 27 * ci) * sizeof(float);
+    VaeOps ops(weights, bytes + map.size() * sizeof(int));
+    auto input = upload(ops, x);
+    auto neighbors = upload(ops, map);
+    const std::string name = sparse ? "subm" : "grid";
+    auto run = [&] { return ops.conv(name, input.get(), rows, ci, co, 3, neighbors.get()); };
+    auto held = ops.allocate<std::byte>(3 * 27 * ci * sizeof(float) + 1);
+    try {
+        run();
+        throw std::logic_error("convolution exceeded the device budget");
+    } catch (const std::runtime_error& e) {
+        if (std::string(e.what()).find("budget") == std::string::npos) throw;
+    }
+    held.reset();
+    auto result = run();
+    compare(name, result.get(), expected);
+    if (!sparse) return;
+    result.reset();
+    neighbors.reset();
+
+    // Same nine children, now indexed through their coarse grid in decoder slot order.
+    const std::vector<Cell> parents{{1, 0, 0}, {0, 0, 0}, {0, 1, 0}, {1, 1, 0}, {0, 0, 1}};
+    const std::vector<int> slots{2, 4, 6, 10, 15, 20, 28, 33, 34};
+    std::vector<int> offsets(8 * parents.size() + 1);
+    for (int slot : slots)
+        offsets[slot + 1] = 1;
+    for (std::size_t i = 1; i < offsets.size(); ++i)
+        offsets[i] += offsets[i - 1];
+    auto coarse = upload(ops, neighborhood(parents));
+    auto codes = upload(ops, slots);
+    auto prefix = upload(ops, offsets);
+    const VaeOps::Refinement children{codes.get(), prefix.get()};
+    auto refined = ops.refine_map(rows, coarse.get(), children);
+    std::vector<int> actual(map.size());
+    check(cudaMemcpy(actual.data(), refined.get(), actual.size() * sizeof(int), cudaMemcpyDeviceToHost));
+    if (actual != map) throw std::runtime_error("refined map disagrees with child coordinates");
+    refined.reset();
+    auto direct = ops.conv(name, input.get(), rows, ci, co, 0, coarse.get(), {}, children);
+    compare("on-demand child convolution", direct.get(), expected);
+}
+
+void compact_convolution(const pi3d::Weights& weights) {
+    constexpr int rows = 257, channels = parent_width / 2, tile = 16;
+    constexpr std::array masks{0xff, 0x00, 0x80, 0x55};
+    std::vector<float> x(rows * parent_width);
+    for (int i = 0; i < rows * parent_width; ++i)
+        x[i] = (i * 17 % 127 - 63) / 64.f;
+    std::vector<int> map(rows * 27), offsets{0};
+    std::vector<double> expected;
+    for (int r = 0; r < rows; ++r) {
+        for (int k = 0; k < 27; ++k)
+            map[r * 27 + k] = (r + k) % 5 ? (r * 71 + k * 13) % rows : -1;
+        map[r * 27 + 13] = r;
+        // The first tile emits nothing; the second emits every slot.
+        const int mask = r < tile ? 0 : r < 2 * tile ? 0xff : masks[r % masks.size()];
+        for (int bit = 0; bit < 8; ++bit) {
+            const bool keep = mask & (1 << bit);
+            offsets.push_back(offsets.back() + keep);
+            if (!keep) continue;
+            const int neighbor = map[r * 27 + bit];
+            for (int c = 0; c < channels; ++c) {
+                const int j = (bit % 2) * channels + c;
+                double value = x[r * parent_width + j] + bit / 16.;
+                if (neighbor >= 0) value -= .5 * x[(neighbor + 1) * parent_width - 1 - j];
+                expected.push_back(value);
+            }
+        }
+    }
+    // Only the selected children and 16 patch/output pairs fit. The tail is one full parent.
+    const auto fixed = x.size() + expected.size() + packed_width * (27 * parent_width + 1);
+    const auto scratch = tile * (27 * parent_width + packed_width);
+    VaeOps ops(weights, (fixed + scratch) * sizeof(float) + (map.size() + offsets.size()) * sizeof(int));
+    auto input = upload(ops, x);
+    auto neighbors = upload(ops, map);
+    auto prefix = upload(ops, offsets);
+    auto y = ops.conv("expand", input.get(), rows, parent_width, packed_width, 0, neighbors.get(),
+                      {offsets.back(), prefix.get()});
+    compare("compact convolution", y.get(), expected);
+}
+
+void residual_mlp(const pi3d::Weights& weights) {
+    constexpr int tile = 16384, rows = 2 * tile + 1;
+    std::vector<float> x(2 * rows), residual(2 * rows);
+    for (int i = 0; i < 2 * rows; ++i) {
+        x[i] = (i * 3 % 37 - 18) / 16.f;
+        residual[i] = (i * 7 % 23 - 11) / 8.f;
+    }
+    std::vector<double> expected(residual.begin(), residual.end());
+    const auto params = mlp_up.size() + mlp_bias.size() + mlp_down.size() + linear_bias.size();
+    const auto budget = (x.size() + residual.size() + params + tile * (8 + 2)) * sizeof(float);
+    VaeOps ops(weights, budget);
+    auto input = upload(ops, x);
+    auto dst = upload(ops, residual);
+    auto run = [&] { ops.residual_mlp("mlp", input.get(), dst.get(), rows, 2); };
+    auto held = ops.allocate<std::byte>(1);
+    try {
+        run();
+        throw std::logic_error("MLP exceeded the device budget");
+    } catch (const std::runtime_error& e) {
+        const std::string message = e.what();
+        if (message.find("budget") == std::string::npos ||
+            message.find(std::to_string(budget)) == std::string::npos)
+            throw;
+    }
+    compare("residual on budget failure", dst.get(), expected);
+    held.reset();
+    run();
+    for (int r = 0; r < rows; ++r) {
+        for (int o = 0; o < 2; ++o) {
+            double sum = linear_bias[o];
+            for (int h = 0; h < 8; ++h) {
+                const double a = mlp_bias[h] + mlp_up[2 * h] * x[2 * r] + mlp_up[2 * h + 1] * x[2 * r + 1];
+                sum += mlp_down[o * 8 + h] * a / (1. + std::exp(-a));
+            }
+            expected[2 * r + o] += sum;
+        }
+    }
+    compare("residual MLP", dst.get(), expected);
+}
+
+void affine(const pi3d::Weights& weights) {
+    VaeOps ops(weights, 0);
+    const std::vector<float> x{2.f, -.5f, 1.f, -.75f, -.75f, -.75f, 1.f, 1.125f, 1.25f};
+    const int rows = static_cast<int>(x.size()) / co;
+    constexpr float eps = .03125f;
+    auto silu = [](double v) { return v / (1. + std::exp(-v)); };
+    for (bool named : {false, true}) {
+        std::vector<double> norm, linear;
+        for (int r = 0; r < rows; ++r) {
+            const auto* p = x.data() + r * co;
+            const double mean = (p[0] + p[1] + p[2]) / 3.;
+            double variance = 0;
+            for (int i = 0; i < co; ++i)
+                variance += (p[i] - mean) * (p[i] - mean) / co;
+            for (int i = 0; i < co; ++i) {
+                const double z = (p[i] - mean) / std::sqrt(variance + eps);
+                norm.push_back(named ? silu(z * gain[i] + shift[i]) : z);
+            }
+            for (int o = 0; o < ci; ++o) {
+                double sum = linear_bias[o];
+                for (int i = 0; i < co; ++i)
+                    sum += norm[r * co + i] * matrix[o * co + i];
+                linear.push_back(named ? sum : silu(sum));
+            }
+        }
+        auto input = upload(ops, x);
+        ops.norm(named ? "norm" : "", input.get(), rows, co, eps, named);
+        compare("norm", input.get(), norm);
+        auto y = ops.linear("linear", input.get(), rows, co, ci, !named);
+        compare("linear", y.get(), linear);
+    }
+}
+} // namespace
+
+int main() try {
+    int count = 0;
+    const auto status = cudaGetDeviceCount(&count);
+    if (status == cudaErrorNoDevice || status == cudaErrorInsufficientDriver ||
+        (status == cudaSuccess && !count))
+        return 77;
+    check(status);
+    const TempDir dir;
+    const auto path = dir.path / "vae.safetensors";
+    fixture(path);
+    const pi3d::Weights weights(path);
+    convolution(weights, false);
+    convolution(weights, true);
+    compact_convolution(weights);
+    residual_mlp(weights);
+    affine(weights);
+    return 0;
+} catch (const std::exception& e) {
+    std::cerr << e.what() << '\n';
+    return 1;
+}

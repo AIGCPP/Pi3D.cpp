@@ -28,7 +28,10 @@ def check_tree(prefix, cuda, system):
             require(not path.name.startswith(("libcu", "libnv")) and path.name != "EULA.txt",
                     f"system-CUDA package contains {path}")
     required = [prefix / HEADER, prefix / "lib/libturbojpeg.so.0",
-                prefix / "lib/cmake/Pi3D/Pi3DConfig.cmake", licenses / "LICENSE", licenses / "NOTICE",
+                prefix / "lib/cmake/Pi3D/Pi3DConfig.cmake", prefix / "lib/cmake/Pi3D/Pi3DTargets.cmake",
+                prefix / "share/doc/pi3d/docs/c-api.md", prefix / "share/doc/pi3d/docs/server-protocol.md",
+                prefix / "share/doc/pi3d/docs/integration.md", licenses / "THIRD_PARTY_NOTICES.md",
+                licenses / "LICENSE", licenses / "NOTICE",
                 licenses / "xatlas/LICENSE", licenses / "meshoptimizer/LICENSE.md",
                 licenses / "libjpeg-turbo/LICENSE.md", licenses / "libjpeg-turbo/README.ijg",
                 licenses / "nlohmann-json/LICENSE.MIT"]
@@ -113,10 +116,11 @@ def main():
     check_server(server, version, protocol, abi, env)
 
     with tempfile.TemporaryDirectory(prefix="pi3d-consumer-") as build:
-        subprocess.run(["cmake", "-S", "examples/c", "-B", build, "-DCMAKE_BUILD_TYPE=Release",
+        example = prefix / "share/doc/pi3d/examples/consumer-cmake"
+        subprocess.run(["cmake", "-S", example, "-B", build, "-DCMAKE_BUILD_TYPE=Release",
                         f"-DCMAKE_PREFIX_PATH={prefix}"], env=env, check=True)
         subprocess.run(["cmake", "--build", build], env=env, check=True)
-        consumer = Path(build) / "pi3d-example-c"
+        consumer = Path(build) / "pi3d_consumer"
         deps = check_links(consumer, libdir, bundled, env)
         require(soname in deps, f"C consumer did not link {soname}")
         result = subprocess.check_output([consumer], text=True, env=env, timeout=15)
