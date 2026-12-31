@@ -40,10 +40,7 @@ struct Plan {
         const auto n = static_cast<std::size_t>(rows);
         const auto l = static_cast<std::size_t>(model.context_tokens);
         state = floats(n * width);
-        norm = floats(n * width);
         result = floats(n * width);
-        const auto zeros = std::max(l * feature_width, model.pixal ? n * model.projection_width : 0);
-        wide = floats(std::max(n * expansion, (n + 2 * l) * width + zeros));
         mod = floats(6 * width);
         local_mod = floats(6 * width);
         shared = reserve(model.shared.bytes);
@@ -51,6 +48,11 @@ struct Plan {
         projection = floats(model.pixal ? n * model.projection_width : 0);
         xyz = reserve(model.stage == Stage::structure ? 0 : n * sizeof(Cell));
         texture_input = floats(model.stage == Stage::texture ? n * model.input.in : 0);
+        // Keep these contiguous: once QKV has been projected, the unused MLP tail,
+        // normalization buffer and linear scratch are all idle until the output projection.
+        const auto zeros = std::max(l * feature_width, model.pixal ? n * model.projection_width : 0);
+        wide = floats(std::max(n * expansion, (n + 2 * l) * width + zeros));
+        norm = floats(n * width);
         scratch = reserve(std::max(
             {attention_workspace(rows, rows), attention_workspace(rows, model.context_tokens),
              linear_workspace(rows, expansion), linear_workspace(model.context_tokens, feature_width)}));
@@ -114,6 +116,9 @@ class Flow {
 
     Bytes* ptr(Slot s) { return memory.get() + s.offset; }
     float* fp(Slot s) { return reinterpret_cast<float*>(ptr(s)); }
+    std::span<float> scores_from(Slot s) {
+        return {fp(s), (plan.workspace.offset - s.offset) / sizeof(float)};
+    }
 
     void upload(const Pack& pack, Bytes* destination) {
         for (const auto& [tensor, slot] : pack.entries) {
@@ -143,19 +148,19 @@ class Flow {
         auto* a = fp(plan.result);
         auto* wide = fp(plan.wide);
         auto* m = fp(plan.local_mod);
-        auto* temp = ptr(plan.scratch);
+        auto temp = scores_from(plan.scratch);
         const int hidden = tokens * width;
         const auto* xyz = model.stage == Stage::structure ? nullptr : plan.xyz.get<int>(memory.get());
         auto linear = [&](const Linear& l, const float* in, float* out, int rows = 0) {
             convrot_linear(blas.handle, rows ? rows : tokens, l.in, l.out, in, l.w.get<std::int8_t>(weights),
-                           l.scale.get(weights), l.bias.get(weights), out, temp);
+                           l.scale.get(weights), l.bias.get(weights), out, temp.data());
         };
         check(cudaMemcpyAsync(m, fp(plan.mod), 6 * width * sizeof(float), cudaMemcpyDeviceToDevice));
         add(6 * width, m, b.modulation.get(weights));
         normalize(tokens, width, x, h, 1e-6f, m, m + width, true);
         linear(b.qkv, h, wide);
         attention(blas.handle, wide, nullptr, tokens, tokens, xyz, b.self_q.get(weights),
-                  b.self_k.get(weights), a, temp);
+                  b.self_k.get(weights), a, scores_from(plan.wide).subspan(3 * hidden));
         linear(b.self_out, a, h);
         add(hidden, x, h, m + 2 * width, width);
 

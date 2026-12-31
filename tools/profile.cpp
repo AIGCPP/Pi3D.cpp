@@ -1,8 +1,9 @@
-// Linux: link this same file against either revision's static libraries.
+// Linux: profile attention TOKENS uses compact scratch; append arena to include the idle MLP buffers.
 // g++ -O2 -std=c++20 -Isrc -I/opt/cuda/include tools/profile.cpp -Lbuild -ldecoders -lkernels -lweights \
 //     -L/opt/cuda/lib64 -lcudart -lcublas -Wl,--wrap=cudaMalloc,--wrap=cudaFree -o build/profile
 #include "attention.hpp"
 #include "decoder.hpp"
+#include "model.hpp"
 #include "ops.hpp"
 
 #include <algorithm>
@@ -42,9 +43,11 @@ namespace {
 using namespace pi3d;
 using Clock = std::chrono::steady_clock;
 
-void bench_attention(int n) {
-    constexpr int width = 1536;
-    const auto scratch = attention_workspace(n, n);
+void bench_attention(int n, bool arena) {
+    const auto compact = attention_workspace(n, n);
+    const auto scratch = arena ? std::size_t(n) * (expansion - 2 * width) * sizeof(float) +
+                                     std::max(compact, linear_workspace(n, expansion))
+                               : compact;
     cublasHandle_t handle;
     check(cublasCreate(&handle));
     float *q, *out, *scores, *gain;
@@ -66,12 +69,13 @@ void bench_attention(int n) {
     std::vector<double> times;
     for (int i = 0; i < 8; i++) {
         const auto start = Clock::now();
-        attention(handle, q, nullptr, n, n, xyz, gain, gain, out, scores);
+        attention(handle, q, nullptr, n, n, xyz, gain, gain, out, {scores, scratch / sizeof(float)});
         check(cudaDeviceSynchronize());
         if (i >= 3) times.push_back(std::chrono::duration<double, std::milli>(Clock::now() - start).count());
     }
     std::sort(times.begin(), times.end());
-    std::cout << "tokens=" << n << " median_ms=" << times[2] << " scratch_bytes=" << scratch << '\n';
+    std::cout << "tokens=" << n << " median_ms=" << times[2] << " scratch_bytes=" << scratch
+              << " peak_bytes=" << peak << '\n';
     for (void* p : {static_cast<void*>(q), static_cast<void*>(out), static_cast<void*>(scores),
                     static_cast<void*>(gain), static_cast<void*>(xyz)})
         check(cudaFree(p));
@@ -101,17 +105,18 @@ void bench_shape(const std::filesystem::path& vae, const std::filesystem::path& 
 } // namespace
 
 int main(int argc, char** argv) try {
-    if (argc == 3 && std::string_view(argv[1]) == "attention") {
+    if ((argc == 3 || (argc == 4 && std::string_view(argv[3]) == "arena")) &&
+        std::string_view(argv[1]) == "attention") {
         const std::string_view value(argv[2]);
         int n = 0;
         const auto end = value.data() + value.size();
         const auto result = std::from_chars(value.data(), end, n);
         if (result.ec != std::errc{} || result.ptr != end) throw std::invalid_argument("invalid token count");
-        bench_attention(n);
+        bench_attention(n, argc == 4);
     } else if (argc == 4 && std::string_view(argv[1]) == "shape") {
         bench_shape(argv[2], argv[3]);
     } else {
-        throw std::invalid_argument("profile attention TOKENS | profile shape SHAPE_VAE STAGES_DIR");
+        throw std::invalid_argument("profile attention TOKENS [arena] | profile shape SHAPE_VAE STAGES_DIR");
     }
 } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';
