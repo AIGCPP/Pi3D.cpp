@@ -1,7 +1,8 @@
 #include "attention.hpp"
+#include "maximum.cuh"
+#include "runtime.hpp"
 
 #include <cub/block/block_reduce.cuh>
-#include <cuda/functional>
 #include <cuda_runtime.h>
 #include <math_constants.h>
 
@@ -22,8 +23,8 @@ constexpr int width = heads * dim;
 constexpr int threads = 256;
 
 void check(cudaError_t status, const char* operation) {
-    if (status != cudaSuccess)
-        throw std::runtime_error(std::string(operation) + ": " + cudaGetErrorString(status));
+    if (status == cudaErrorMemoryAllocation) throw BudgetExceeded(std::string(operation) + ": out of memory");
+    if (status != cudaSuccess) throw CudaError(std::string(operation) + ": " + cudaGetErrorString(status));
 }
 
 void check(cublasStatus_t status, const char* operation) {
@@ -32,7 +33,9 @@ void check(cublasStatus_t status, const char* operation) {
     std::string error =
         std::string(operation) + ": " + cublasGetStatusName(status) + ": " + cublasGetStatusString(status);
     if (pending != cudaSuccess) error += std::string("; CUDA: ") + cudaGetErrorString(pending);
-    throw std::runtime_error(error);
+    if (status == CUBLAS_STATUS_ALLOC_FAILED || pending == cudaErrorMemoryAllocation)
+        throw BudgetExceeded(error);
+    throw CudaError(error);
 }
 
 struct Tile {
@@ -44,15 +47,20 @@ struct Tile {
 Tile layout(int queries, int keys) {
     if (queries < 1 || queries > max_tokens || keys < 1 || keys > max_tokens)
         throw std::invalid_argument("attention requires 1..65536 query and context tokens");
-    constexpr int max_scores = (64 * 1024 * 1024) / (heads * sizeof(float));
-    const int capacity = keys <= dense_tokens ? 1024 * 1024 : max_scores;
-    const bool grouped = keys > 8192 && queries >= 256;
-    const int pitch = grouped ? (keys + 31) & ~31 : keys;
-    const int batch = grouped ? 2 : heads;
+    constexpr int max_scores = (64 * 1024 * 1024) / sizeof(float);
+    if (keys > 8192 && queries >= 256) {
+        constexpr int batch = 2;
+        const int pitch = (keys + 31) & ~31;
+        // Rounding the pair down to a power of two per original head can waste nearly
+        // half the workspace. Keep complete 128-query GEMM tiles and reread K/V less.
+        const int rows = (max_scores / batch / pitch / 128) * 128;
+        return {std::min(rows, queries), batch, pitch};
+    }
+    const int capacity = keys <= dense_tokens ? 1024 * 1024 : max_scores / heads;
     int rows = max_tokens;
-    while (rows > capacity / pitch)
+    while (rows > capacity / keys)
         rows /= 2;
-    return {std::min(rows * (heads / batch), queries), batch, pitch};
+    return {std::min(rows, queries), heads, keys};
 }
 
 __device__ void rotate(float& x, float& y, int token, int pair, const int* xyz) {
@@ -104,7 +112,7 @@ template <int Items> __global__ void softmax(float* scores, int keys, int pitch)
         const int j = threadIdx.x + i * threads;
         values[i] = j < keys ? row[j] : -CUDART_INF_F;
     }
-    const float maximum = Reduce(storage).Reduce(values, cuda::maximum<>{});
+    const float maximum = Reduce(storage).Reduce(values, Maximum{});
     if (threadIdx.x == 0) peak = maximum;
     __syncthreads();
 #pragma unroll
@@ -130,7 +138,7 @@ __global__ void softmax_long(float* scores, int keys, int pitch) {
     float high = -CUDART_INF_F;
     for (int j = threadIdx.x; j < keys; j += threads)
         high = fmaxf(high, row[j]);
-    const float maximum = Reduce(storage).Reduce(high, cuda::maximum<>{});
+    const float maximum = Reduce(storage).Reduce(high, Maximum{});
     if (threadIdx.x == 0) peak = maximum;
     __syncthreads();
     float subtotal = 0.0f;

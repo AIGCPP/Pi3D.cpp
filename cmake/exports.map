@@ -1,0 +1,4 @@
+{
+  global: pi3d_*;
+  local: *;
+};

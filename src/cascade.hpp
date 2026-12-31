@@ -21,6 +21,6 @@ struct Reconstruction {
 
 std::vector<Cell> refine_cells(std::span<const Cell> cells, bool pixal);
 std::vector<float> project(const Weights& features, std::span<const Cell> cells, int resolution);
-void reconstruct(const Reconstruction& job);
+void reconstruct(const Reconstruction& job,const Weights* resident=nullptr);
 void export_shape(const Reconstruction& job, bool pixal);
 } // namespace pi3d

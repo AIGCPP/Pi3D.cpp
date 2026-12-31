@@ -1,3 +1,4 @@
+#include "runtime.hpp"
 #include "shading.hpp"
 
 #include <algorithm>
@@ -75,6 +76,7 @@ void tangents(Atlas& atlas) {
 
 void rasterize(const Atlas& atlas, int side, std::span<Texel> samples) {
     for (Index i = 0; i < atlas.mesh.faces.size(); ++i) {
+        if ((i & 1023) == 0) checkpoint();
         const auto [a, b, c] = atlas.mesh.faces[i];
         const auto pixel = [&](Index v, int axis) { return double(atlas.uv[v][axis]) * side - .5; };
         const double x0 = pixel(a, 0), x1 = pixel(b, 0), x2 = pixel(c, 0);
@@ -213,9 +215,10 @@ void paint(const Atlas& atlas, const MaterialField& material, std::span<const Te
     const auto byte = [](float v) { return static_cast<std::uint8_t>(std::clamp(v, 0.f, 1.f) * 255 + .5f); };
     const auto limit = std::min(16u, 1u + unsigned(maps.side) / 128);
     const auto workers = std::clamp(std::thread::hardware_concurrency(), 1u, limit);
-    auto run = [&](unsigned worker) {
+    auto run = [&, control = active](unsigned worker) {
         const auto end = samples.size() * (worker + 1) / workers;
         for (auto i = samples.size() * worker / workers; i < end; ++i) {
+            if ((i & 255) == 0 && control.stop && control.stop(control.state)) return;
             const auto [face, b, c] = samples[i];
             if (face == empty) continue;
             const auto [u, v, w] = atlas.mesh.faces[face];
@@ -236,6 +239,8 @@ void paint(const Atlas& atlas, const MaterialField& material, std::span<const Te
     for (unsigned i = 1; i < workers; ++i)
         threads.emplace_back(run, i);
     run(0);
+    threads.clear();
+    checkpoint();
 }
 
 // Exact nearest-coverage dilation in two linear passes. Reuse the completed
@@ -292,6 +297,7 @@ Atlas unwrap(const Mesh& mesh, std::span<const Point> normals, int side) {
     for (const auto& f : mesh.faces)
         for (auto v : f)
             if (v >= mesh.vertices.size()) throw std::invalid_argument("mesh index outside vertex array");
+    Control control = active;
     std::unique_ptr<xatlas::Atlas, decltype(&xatlas::Destroy)> packed(xatlas::Create(), xatlas::Destroy);
     {
         // xatlas uses an absolute area epsilon. Work in grid-scale units so the
@@ -315,6 +321,14 @@ Atlas unwrap(const Mesh& mesh, std::span<const Point> normals, int side) {
         decl.indexFormat = xatlas::IndexFormat::UInt32;
         decl.indexCount = static_cast<Index>(mesh.faces.size() * 3);
         decl.faceMaterialData = groups.empty() ? nullptr : groups.data();
+        if (control.stop)
+            xatlas::SetProgressCallback(
+                packed.get(),
+                [](xatlas::ProgressCategory, int, void* data) {
+                    const auto& c = *static_cast<const Control*>(data);
+                    return !c.stop(c.state);
+                },
+                &control);
         const auto error = xatlas::AddMesh(packed.get(), decl);
         if (error != xatlas::AddMeshError::Success)
             throw std::runtime_error(std::string("UV unwrap: ") + xatlas::StringForEnum(error));
@@ -325,6 +339,7 @@ Atlas unwrap(const Mesh& mesh, std::span<const Point> normals, int side) {
     pack.resolution = pack.maxChartSize = std::clamp(side, 32, 4096);
     pack.padding = std::max(1u, pack.resolution / 512);
     xatlas::Generate(packed.get(), charts, pack);
+    checkpoint();
     if (packed->atlasCount > 1 || packed->meshCount != 1 ||
         packed->meshes[0].indexCount != mesh.faces.size() * 3)
         throw std::runtime_error("UV unwrap did not return all triangles in one atlas");

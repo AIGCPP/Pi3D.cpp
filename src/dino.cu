@@ -1,7 +1,7 @@
 #include "vision.hpp"
+#include "maximum.cuh"
 
 #include <cub/block/block_reduce.cuh>
-#include <cuda/functional>
 #include <cuda_runtime.h>
 #include <math_constants.h>
 
@@ -148,7 +148,7 @@ __global__ void softmax(float* scores, int n) {
         row[i] = scores[i];
         high = fmaxf(high, row[i]);
     }
-    const float maximum = Reduce(storage).Reduce(high, cuda::maximum<>{});
+    const float maximum = Reduce(storage).Reduce(high, Maximum{});
     if (threadIdx.x == 0) peak = maximum;
     __syncthreads();
     float sum = 0.f;

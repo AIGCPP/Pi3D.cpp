@@ -1,4 +1,6 @@
 #include "weights.hpp"
+#include "runtime.hpp"
+#include <cstring>
 
 #include <algorithm>
 #include <bit>
@@ -72,7 +74,8 @@ Weights::Weights(const std::filesystem::path& path) {
         throw std::runtime_error("Expected a regular file: " + path.string());
     file_.rdbuf()->pubsetbuf(nullptr, 0);
     file_.open(path, std::ios::binary | std::ios::ate);
-    if (!file_) throw std::runtime_error("Cannot open " + path.string());
+    if (!file_)
+        throw std::system_error(errno ? errno : EIO, std::generic_category(), "Cannot open " + path.string());
     const std::streamoff length = file_.tellg();
     std::uint64_t n;
     if (length < 8 || !file_.seekg(0).read(reinterpret_cast<char*>(&n), sizeof(n)) || n == 0 ||
@@ -130,14 +133,36 @@ const Tensor& Weights::at(const std::string& name) const {
     return it->second;
 }
 
+std::size_t Weights::preload(std::size_t bytes) {
+    const auto size = std::min(bytes, data_bytes_);
+    if (size == cached_) return size;
+    release();
+    if (!size) return 0;
+    auto cache = std::make_unique_for_overwrite<std::byte[]>(size);
+    file_.seekg(static_cast<std::streamoff>(data_start_));
+    for (std::size_t i = 0; i < size;) {
+        checkpoint();
+        const auto n = std::min(size - i, std::size_t(4) << 20);
+        if (!file_.read(reinterpret_cast<char*>(cache.get() + i), static_cast<std::streamsize>(n)))
+            throw std::system_error(EIO, std::generic_category(), "Failed to preload tensor data");
+        i += n;
+    }
+    checkpoint();
+    prefix_ = std::move(cache);
+    return cached_ = size;
+}
+
 void Weights::read(const Tensor& tensor, void* dst, std::size_t bytes) const {
     if (bytes != tensor.bytes || tensor.offset > data_bytes_ || bytes > data_bytes_ - tensor.offset ||
         (bytes && !dst))
         throw std::runtime_error("Invalid tensor read");
     if (!bytes) return;
-    file_.seekg(static_cast<std::streamoff>(data_start_ + tensor.offset));
-    if (!file_.read(static_cast<char*>(dst), static_cast<std::streamsize>(bytes)))
-        throw std::runtime_error("Failed to read tensor data");
+    const auto hit = tensor.offset < cached_ ? std::min(cached_ - tensor.offset, bytes) : 0;
+    if (hit) std::memcpy(dst, prefix_.get() + tensor.offset, hit);
+    if (hit == bytes) return;
+    file_.seekg(static_cast<std::streamoff>(data_start_ + tensor.offset + hit));
+    if (!file_.read(static_cast<char*>(dst) + hit, static_cast<std::streamsize>(bytes - hit)))
+        throw std::system_error(EIO, std::generic_category(), "Failed to read tensor data");
 }
 
 void Weights::require_convrot(const std::string& prefix) const {

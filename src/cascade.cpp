@@ -2,6 +2,7 @@
 
 #include "decoder.hpp"
 #include "encoder.hpp"
+#include "runtime.hpp"
 #include "structure.hpp"
 
 #include <algorithm>
@@ -153,6 +154,10 @@ Shape restore(const fs::path& dir, int resolution) {
 }
 } // namespace
 
+void validate_reuse(const Reconstruction& job) {
+    if (!job.reuse.empty()) restore(job.reuse, job.resolution);
+}
+
 void export_shape(const Reconstruction& job, bool pixal) {
     if (fs::exists(job.output)) throw std::runtime_error("output already exists: " + job.output.string());
     const auto shape = restore(job.stages, job.resolution);
@@ -161,20 +166,25 @@ void export_shape(const Reconstruction& job, bool pixal) {
     write_glb(job.output, surface(job, std::move(field), pixal), job.faces);
 }
 
-void reconstruct(const Reconstruction& job) {
-    if (fs::exists(job.output)) throw std::runtime_error("output already exists: " + job.output.string());
-    if (!job.preview.empty() && (job.preview == job.output || fs::exists(job.preview)))
-        throw std::runtime_error("preview requires a separate new path");
-    const Weights weights(job.weights), vae(job.vae);
+void reconstruct(const Reconstruction& job, const Weights* resident) {
+    validate_job(job, false);
+    std::optional<Weights> local;
+    const Weights& weights = resident ? *resident : local.emplace(job.weights);
+    const Weights vae(job.vae);
     const bool pixal = weights.contains("model.structure_model.blocks.0.cross_attn.proj_linear.weight");
     if (!job.image.empty() && job.pixal != pixal)
         throw std::runtime_error("diffusion weights do not match selected model family");
     if (!job.stages.empty() && !fs::create_directories(job.stages))
         throw std::runtime_error("use a new directory for --stages");
     std::optional<Encoder> encoder;
-    if (!job.image.empty()) encoder.emplace(job);
+    if (!job.image.empty()) {
+        progress("foreground", 0, 1, 0);
+        encoder.emplace(job);
+        progress("vision", 0, 1, .02);
+    }
     auto shape = job.reuse.empty() ? generate(job, weights, vae, encoder ? &*encoder : nullptr)
                                    : restore(job.reuse, job.resolution);
+    progress("decode", 0, 1, .66);
     Subdivision guide;
     auto field = decode_shape(vae, shape.cells, shape.samples, job.resolution, false, job.budget,
                               encoder ? &guide : nullptr);
@@ -194,6 +204,7 @@ void reconstruct(const Reconstruction& job) {
     if (!job.stages.empty())
         write_f32(job.stages / "texture-slat.safetensors", "samples", {1, 32, shape.cells.size(), 1},
                   samples);
+    progress("texture_decode", 0, 1, .9);
     const Weights decoder(job.texture_vae);
     auto material = decode_texture(decoder, shape.cells, samples, guide, job.resolution, pixal, job.budget);
     write_material(job.output, std::move(mesh), job.faces, material, job.texture, job.preview, pixal);

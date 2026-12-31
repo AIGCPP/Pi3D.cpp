@@ -1,4 +1,5 @@
 #include "material.hpp"
+#include "runtime.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -421,11 +422,15 @@ void write_material(const std::filesystem::path& output, Mesh mesh, std::size_t 
     orient(mesh);
     Mesh low = mesh;
     simplify(low, target);
+    progress("uv", 0, 1, .93);
     std::cerr << "UV: " << low.faces.size() << " triangles, " << side << " px\n";
     const auto atlas = unwrap(low, smooth_normals(low), side);
     low = {};
+    progress("bake", 0, 1, .95);
     std::cerr << "baking base color, ORM and normals\n";
     const auto maps = bake(atlas, material, mesh, side);
+    if (!preview.empty()) progress("preview", 0, 1, .99);
+    checkpoint();
     write_textured_glb(output, atlas, maps);
     if (!preview.empty()) {
         try {

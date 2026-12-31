@@ -1,0 +1,176 @@
+# Both CI and release build the same Linux x86_64 packages. No GPU or model files are needed.
+name: build
+
+on:
+  workflow_call:
+    inputs:
+      retention-days:
+        type: number
+        default: 7
+      sccache-recache:
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  flavour:
+    name: linux-cuda${{ matrix.major }} (CUDA ${{ matrix.cuda }})
+    runs-on: ubuntu-22.04
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Pin the individual packages too: NVIDIA publishes hotfixes under the same major.minor.
+          - cuda: "12.8.1"
+            major: "12"
+            nvcc: "12.8.93"
+            apt: >-
+              cuda-nvcc-12-8=12.8.93-1 cuda-nvvm-12-8=12.8.93-1 cuda-crt-12-8=12.8.93-1
+              cuda-cudart-12-8=12.8.90-1 cuda-cudart-dev-12-8=12.8.90-1 cuda-cccl-12-8=12.8.90-1
+              cuda-documentation-12-8=12.8.90-1 libcurand-12-8=10.3.9.90-1 libcurand-dev-12-8=10.3.9.90-1
+              libcublas-12-8=12.8.4.1-1 libcublas-dev-12-8=12.8.4.1-1
+          - cuda: "13.3.1"
+            major: "13"
+            nvcc: "13.3.73"
+            apt: >-
+              cuda-nvcc-13-3=13.3.73-1 libnvvm-13-3=13.3.73-1 cuda-crt-13-3=13.3.73-1
+              libnvptxcompiler-13-3=13.3.73-1 cuda-cudart-13-3=13.3.29-1 cuda-cudart-dev-13-3=13.3.29-1
+              cuda-culibos-dev-13-3=13.3.33-1 cccl-13-3=13.3.3.4.1-1 cuda-documentation-13-3=13.3.73-1
+              libcurand-13-3=10.4.3.29-1 libcurand-dev-13-3=10.4.3.29-1 libcublas-13-3=13.6.0.2-1
+              libcublas-dev-13-3=13.6.0.2-1
+    env:
+      preset: linux-cuda${{ matrix.major }}
+      CUDA_MAJOR: ${{ matrix.major }}
+      CUDA_VISIBLE_DEVICES: ""
+      CC: gcc-12
+      CXX: g++-12
+      CUDAHOSTCXX: g++-12
+      CMAKE_BUILD_PARALLEL_LEVEL: "3"
+      SCCACHE_GHA_ENABLED: "true"
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: lukka/get-cmake@fffaaafeea488556c2c12dad60690008bc1caacb # v4.4.2
+
+      - name: GCC 12, build dependencies and CUDA packages
+        env:
+          CUDA_VERSION: ${{ matrix.cuda }}
+          CUDA_PACKAGES: ${{ matrix.apt }}
+        run: |
+          cd "$RUNNER_TEMP"
+          repo=https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/x86_64
+          curl -fsSL "$repo/cuda-keyring_1.1-1_all.deb" -o cuda-keyring.deb
+          echo 'd93190d50b98ad4699ff40f4f7af50f16a76dac3bb8da1eaaf366d47898ff8df  cuda-keyring.deb' | sha256sum -c -
+          sudo dpkg -i cuda-keyring.deb
+          sudo apt-get update
+          read -ra packages <<< "$CUDA_PACKAGES"
+          sudo apt-get install -y --no-install-recommends g++-12 libpng-dev pkg-config nasm zip unzip "${packages[@]}"
+          sudo apt-get clean
+          for pkg in "${packages[@]}"; do
+            have=$(dpkg-query -W -f='${Version}' "${pkg%%=*}")
+            [[ "$have" == "${pkg#*=}" ]] || { echo "::error::$pkg requested, got $have"; exit 1; }
+          done
+          dir="/usr/local/cuda-${CUDA_VERSION%.*}"
+          echo "CUDA_PATH=$dir" >> "$GITHUB_ENV"
+          echo "$dir/bin" >> "$GITHUB_PATH"
+          echo "LD_LIBRARY_PATH=$RUNNER_TEMP/deps/lib:$dir/lib64" >> "$GITHUB_ENV"
+
+      - name: Check the toolkit and its redistribution license
+        env:
+          NVCC_VERSION: ${{ matrix.nvcc }}
+        run: |
+          nvcc --version | tee "$RUNNER_TEMP/nvcc-version"
+          grep -Fq ", V$NVCC_VERSION" "$RUNNER_TEMP/nvcc-version"
+          for f in bin/nvcc nvvm/bin/cicc lib64/libcudart_static.a include/curand_kernel.h EULA.txt \
+                   lib64/lib{cudart,cublas,cublasLt}.so."$CUDA_MAJOR"; do
+            test -s "$CUDA_PATH/$f" || { echo "::error::$f missing from CUDA"; exit 1; }
+          done
+
+      # Ubuntu 22.04 ships libturbojpeg 2.x, with the same SONAME but without the tj3 API.
+      - name: Build pinned TurboJPEG 3 and install nlohmann/json
+        run: |
+          cd "$RUNNER_TEMP"
+          deps="$RUNNER_TEMP/deps"
+          curl -fsSL https://github.com/libjpeg-turbo/libjpeg-turbo/releases/download/3.1.3/libjpeg-turbo-3.1.3.tar.gz -o jpeg.tar.gz
+          echo '075920b826834ac4ddf97661cc73491047855859affd671d52079c6867c1c6c0  jpeg.tar.gz' | sha256sum -c -
+          mkdir libjpeg-turbo-src
+          tar xzf jpeg.tar.gz --strip-components=1 -C libjpeg-turbo-src
+          cmake -G Ninja -S libjpeg-turbo-src -B jpeg-build -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX="$deps" -DCMAKE_INSTALL_LIBDIR=lib -DENABLE_SHARED=ON -DENABLE_STATIC=OFF -DWITH_TOOLS=OFF
+          cmake --build jpeg-build
+          cmake --install jpeg-build
+          curl -fsSL https://github.com/nlohmann/json/archive/refs/tags/v3.12.0.tar.gz -o json.tar.gz
+          echo '4b92eb0c06d10683f7447ce9406cb97cd4b453be18d7279320f7b2f025c10187  json.tar.gz' | sha256sum -c -
+          mkdir json-src
+          tar xzf json.tar.gz --strip-components=1 -C json-src
+          cmake -G Ninja -S json-src -B json-build -DJSON_BuildTests=OFF -DJSON_Install=ON -DCMAKE_INSTALL_PREFIX="$deps"
+          cmake --install json-build
+          echo "CMAKE_PREFIX_PATH=$deps" >> "$GITHUB_ENV"
+          echo "PKG_CONFIG_PATH=$deps/lib/pkgconfig" >> "$GITHUB_ENV"
+
+      - name: Force sccache recompiles
+        if: inputs.sccache-recache
+        run: echo "SCCACHE_RECACHE=1" >> "$GITHUB_ENV"
+
+      - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+        with:
+          version: v0.18.0
+
+      - name: Configure
+        env:
+          CMAKE_C_COMPILER_LAUNCHER: sccache
+          CMAKE_CXX_COMPILER_LAUNCHER: sccache
+          CMAKE_CUDA_COMPILER_LAUNCHER: sccache
+        run: |
+          pkg-config --exact-version=3.1.3 libturbojpeg
+          cmake --preset "$preset" -DBUILD_TESTING=ON -DPI3D_BUNDLE_CUDA=ON \
+            -DCUDAToolkit_ROOT="$CUDA_PATH" -DPI3D_CUDA_EULA="$CUDA_PATH/EULA.txt" \
+            -DPI3D_TURBOJPEG_LICENSE_DIR="$RUNNER_TEMP/libjpeg-turbo-src" \
+            -DPI3D_JSON_LICENSE="$RUNNER_TEMP/json-src/LICENSE.MIT"
+
+      - name: Build and run CPU tests
+        run: |
+          cmake --build "build/$preset"
+          ctest --test-dir "build/$preset" -LE '^gpu$' --no-tests=error --parallel 4 --output-on-failure
+          sccache --show-stats
+
+      - name: Install and verify both variants without a GPU
+        run: |
+          version=$(python3 .github/scripts/release_version.py --version-only)
+          build="$PWD/build/$preset"
+          name="pi3d-$version-linux-cu$CUDA_MAJOR-x86_64"
+          cmake --install "$build" --prefix "$build/$name"
+          cmake --install "$build" --component Unspecified --prefix "$build/$name-system-cuda"
+          python3 .github/scripts/check_package.py --prefix "$build/$name" --cuda-major "$CUDA_MAJOR"
+          python3 .github/scripts/check_package.py --prefix "$build/$name-system-cuda" --cuda-major "$CUDA_MAJOR" --system-cuda
+          echo "PACKAGE=$name" >> "$GITHUB_ENV"
+
+      - name: Archive the validated trees, preserving their relative library links
+        working-directory: build/${{ env.preset }}
+        run: |
+          for name in "$PACKAGE" "$PACKAGE-system-cuda"; do
+            tar --format=ustar -czf "$name.tar.gz" "$name"
+            zip -qry "$name.zip" "$name"
+            tar --compare -zf "$name.tar.gz"
+            unzip -tq "$name.zip"
+            for file in "$name.tar.gz" "$name.zip"; do sha256sum "$file" | tee "$file.sha256"; done
+          done
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pi3d-${{ env.preset }}
+          path: |
+            build/${{ env.preset }}/pi3d-*.tar.gz
+            build/${{ env.preset }}/pi3d-*.zip
+            build/${{ env.preset }}/pi3d-*.sha256
+          if-no-files-found: error
+          retention-days: ${{ inputs.retention-days }}
+          compression-level: 0

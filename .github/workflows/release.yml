@@ -1,0 +1,173 @@
+# A new vX.Y.Z or vX.Y.Z-rcN tag is the only publishing trigger. Dispatches leave release-assets for review.
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Build and check without publishing. Must stay ticked.
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  version:
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      tag: ${{ steps.version.outputs.tag }}
+      tag_oid: ${{ steps.version.outputs.tag_oid }}
+      is_rc: ${{ steps.version.outputs.is_rc }}
+      previous_tag: ${{ steps.version.outputs.previous_tag }}
+    steps:
+      - name: Refuse moved or deleted tags and non-dry dispatches
+        if: (github.event_name == 'workflow_dispatch' && !inputs.dry_run) || (github.event_name == 'push' && github.event.created != true)
+        run: |
+          echo '::error::Dispatches must be dry runs. Only pushing a new release tag can publish.'
+          exit 1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          filter: tree:0
+      - name: Fetch main and all tags
+        run: git fetch --no-tags --force --filter=tree:0 origin +refs/heads/main:refs/remotes/origin/main '+refs/tags/*:refs/tags/*'
+      - name: Check the pushed tag against the header and release history
+        id: version
+        shell: bash
+        run: |
+          python3 .github/scripts/release_version.py --self-test
+          tag=()
+          if [[ $GITHUB_REF_TYPE == tag ]]; then
+            tag=(--tag "$GITHUB_REF_NAME")
+            test "$(git rev-parse --verify "$GITHUB_REF^{commit}")" = "$(git rev-parse --verify "$GITHUB_SHA^{commit}")"
+            echo "tag_oid=$(git rev-parse --verify "$GITHUB_REF")" >> "$GITHUB_OUTPUT"
+          fi
+          python3 .github/scripts/release_version.py "${tag[@]}" --sha "$GITHUB_SHA" | tee -a "$GITHUB_OUTPUT"
+      - name: Refuse an existing release, including on workflow re-runs
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          if out=$(gh release view "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" --json tagName 2>&1); then
+            echo "::error::Release $GITHUB_REF_NAME already exists"
+            exit 1
+          elif [[ $out != 'release not found' ]]; then
+            echo "::error::Cannot look up release: $out"
+            exit 1
+          fi
+      - name: Require a green ci run for this commit on main
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          mode=()
+          if [[ $GITHUB_EVENT_NAME == workflow_dispatch ]]; then mode=(--dry-run); fi
+          bash .github/scripts/release_gate.sh "${mode[@]}" "$GITHUB_SHA" origin/main "$GITHUB_REPOSITORY"
+
+  build:
+    needs: version
+    uses: ./.github/workflows/build.yml
+    with:
+      retention-days: 30
+
+  package:
+    needs: [version, build]
+    runs-on: ubuntu-22.04
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: pi3d-*
+          path: dist
+          merge-multiple: true
+      - name: Verify both formats of both variants for every CUDA major
+        shell: bash
+        working-directory: dist
+        run: |
+          expected=(pi3d-"$VERSION"-linux-cu{12,13}-x86_64{,-system-cuda}.{tar.gz,zip})
+          actual=(pi3d-*.tar.gz pi3d-*.zip)
+          test "${#actual[@]}" -eq "${#expected[@]}"
+          for file in "${expected[@]}"; do
+            test -s "$file"
+            sha256sum "$file" | diff - "$file.sha256"
+            cat "$file.sha256" >> SHA256SUMS
+          done
+          cat SHA256SUMS
+      - name: Release notes
+        working-directory: dist
+        env:
+          TAG: ${{ needs.version.outputs.tag }}
+          IS_RC: ${{ needs.version.outputs.is_rc }}
+        run: |
+          if [[ $IS_RC == true ]]; then
+            echo "Release candidate $TAG from $GITHUB_SHA. Binaries and archive names use $VERSION without the -rc suffix." >> RELEASE_BODY.md
+          fi
+          echo 'Linux x86_64: choose cu12 or cu13 for your NVIDIA driver. The default package bundles the CUDA runtime and cuBLAS; -system-cuda uses matching system libraries. Model weights are not included.' >> RELEASE_BODY.md
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-assets
+          path: |
+            dist/pi3d-*.tar.gz
+            dist/pi3d-*.zip
+            dist/SHA256SUMS
+            dist/RELEASE_BODY.md
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
+
+  # This is the only write token. No checkout or build code executes here.
+  publish:
+    needs: [version, package]
+    if: github.event_name == 'push' && github.ref_type == 'tag' && github.event.created == true
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-assets
+          path: dist
+      - name: Verify the assets and recheck tag identity and release availability after the build
+        shell: bash
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.version.outputs.version }}
+          TAG_OID: ${{ needs.version.outputs.tag_oid }}
+        run: |
+          sha256sum -c SHA256SUMS
+          gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/v$VERSION" |
+            jq -e --arg tag "$GITHUB_REF" --arg oid "$TAG_OID" --arg final "refs/tags/v$VERSION" '
+              any(.[]; .ref == $tag and .object.sha == $oid) and
+              ($tag == $final or all(.[]; .ref != $final))'
+          existing=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '.[].tag_name')
+          if grep -Fxq "$GITHUB_REF_NAME" <<< "$existing"; then
+            echo "::error::Will not overwrite release $GITHUB_REF_NAME"
+            exit 1
+          fi
+      - uses: softprops/action-gh-release@efb35369e0ad2afab669f228072c1b0d510eae64 # v3.0.3
+        with:
+          files: |
+            dist/pi3d-*.tar.gz
+            dist/pi3d-*.zip
+            dist/SHA256SUMS
+          overwrite_files: false
+          fail_on_unmatched_files: true
+          generate_release_notes: true
+          previous_tag: ${{ needs.version.outputs.previous_tag }}
+          body_path: dist/RELEASE_BODY.md
+          prerelease: ${{ needs.version.outputs.is_rc }}
+          make_latest: ${{ needs.version.outputs.is_rc == 'true' && 'false' || 'true' }}

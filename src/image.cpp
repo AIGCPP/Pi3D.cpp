@@ -2,12 +2,14 @@
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <cmath>
 #include <cstdio>
 #include <memory>
 #include <numbers>
 #include <stdexcept>
 #include <string>
+#include <system_error>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <type_traits>
@@ -54,13 +56,13 @@ Image decode_png(const Byte* data, std::size_t length) {
     png_image png{};
     png.version = PNG_IMAGE_VERSION;
     const std::unique_ptr<png_image, decltype(&png_image_free)> cleanup(&png, png_image_free);
-    if (!png_image_begin_read_from_memory(&png, data, length)) throw std::runtime_error(png.message);
+    if (!png_image_begin_read_from_memory(&png, data, length)) throw std::invalid_argument(png.message);
     dimensions(png.width, png.height);
     const bool alpha = png.format & PNG_FORMAT_FLAG_ALPHA;
     png.format = alpha ? PNG_FORMAT_RGBA : PNG_FORMAT_RGB;
     auto pixels = std::make_unique_for_overwrite<Byte[]>(PNG_IMAGE_SIZE(png));
     if (!png_image_finish_read(&png, nullptr, pixels.get(), 0, nullptr))
-        throw std::runtime_error(png.message);
+        throw std::invalid_argument(png.message);
     return unpack(pixels.get(), png.width, png.height, alpha ? 4 : 3);
 }
 
@@ -68,12 +70,12 @@ Image decode_jpeg(const Byte* data, std::size_t length) {
     const std::unique_ptr<void, decltype(&tj3Destroy)> decoder(tj3Init(TJINIT_DECOMPRESS), tj3Destroy);
     const auto handle = decoder.get();
     if (!handle || tj3Set(handle, TJPARAM_STOPONWARNING, 1) || tj3DecompressHeader(handle, data, length))
-        throw std::runtime_error(tj3GetErrorStr(handle));
+        throw std::invalid_argument(tj3GetErrorStr(handle));
     const int width = tj3Get(handle, TJPARAM_JPEGWIDTH), height = tj3Get(handle, TJPARAM_JPEGHEIGHT);
     dimensions(width, height);
     auto pixels = std::make_unique_for_overwrite<Byte[]>(3 * width * height);
     if (tj3Decompress8(handle, data, length, pixels.get(), 0, TJPF_RGB))
-        throw std::runtime_error(tj3GetErrorStr(handle));
+        throw std::invalid_argument(tj3GetErrorStr(handle));
     return unpack(pixels.get(), width, height, 3);
 }
 
@@ -253,16 +255,19 @@ Image load_image(const std::filesystem::path& path) {
     auto close = [](std::FILE* f) { std::fclose(f); };
     const std::unique_ptr<std::FILE, decltype(close)> file(std::fopen(path.c_str(), "rb"), close);
     struct stat info{};
-    if (!file || fstat(fileno(file.get()), &info) || !S_ISREG(info.st_mode) || info.st_size < 8)
-        throw std::runtime_error("Cannot read image: " + path.string());
+    if (!file || fstat(fileno(file.get()), &info))
+        throw std::system_error(errno, std::generic_category(), "Cannot read image: " + path.string());
+    if (!S_ISREG(info.st_mode) || info.st_size < 8)
+        throw std::invalid_argument("Cannot read image: " + path.string());
     const auto length = std::size_t(info.st_size);
     auto* data = static_cast<Byte*>(mmap(nullptr, length, PROT_READ, MAP_PRIVATE, fileno(file.get()), 0));
-    if (data == MAP_FAILED) throw std::runtime_error("Cannot map image: " + path.string());
+    if (data == MAP_FAILED)
+        throw std::system_error(errno, std::generic_category(), "Cannot map image: " + path.string());
     auto unmap = [length](Byte* p) { munmap(p, length); };
     const std::unique_ptr<Byte, decltype(unmap)> mapping(data, unmap);
     if (png_sig_cmp(data, 0, 8) == 0) return decode_png(data, length);
     if (data[0] == 0xff && data[1] == 0xd8) return decode_jpeg(data, length);
-    throw std::runtime_error("Expected a PNG or JPEG image: " + path.string());
+    throw std::invalid_argument("Expected a PNG or JPEG image: " + path.string());
 }
 
 std::vector<float> mask_input(const Image& image) {

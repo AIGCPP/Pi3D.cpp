@@ -20,6 +20,7 @@ void run(const Request& request);
 struct Condition {
     std::vector<float> context, projection;
 };
+std::size_t structure_min_bytes(const Model& model);
 std::vector<float> read_context(const Model& model, const Weights& features);
 std::vector<float> sample_structure(const Model& model, const Weights& features, int steps,
                                     std::size_t budget);

@@ -1,0 +1,27 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      recache:
+        description: Recompile everything and refresh the sccache entries
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+# Keep a completed run for every main commit: a release tag needs that exact SHA.
+concurrency:
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build:
+    uses: ./.github/workflows/build.yml
+    with:
+      retention-days: 7
+      sccache-recache: ${{ inputs.recache == true }}
