@@ -91,29 +91,27 @@ std::vector<float> project(const Weights& features, std::span<const Cell> cells,
     return out;
 }
 
-Encoder::Encoder(const std::filesystem::path& models, const std::filesystem::path& image, bool pixal,
-                 std::size_t budget, const std::filesystem::path& stages)
-    : weights(models / "clip_vision/dino_v3_L_naf_fp32.safetensors") {
-    vision::set_budget(budget);
-    auto raw = load_image(image);
+Encoder::Encoder(const Reconstruction& job) : weights(job.vision) {
+    vision::set_budget(job.budget);
+    auto raw = load_image(job.image);
     std::vector<float> logits;
     if (raw.alpha.empty()) {
         std::cerr << "foreground: BiRefNet\n";
-        const Weights bg(models / "background_removal/birefnet.safetensors");
+        const Weights bg(job.foreground);
         vision::Net net(bg);
         auto pixels = vision::upload(mask_input(raw), 1024 * 1024, 3);
         logits = vision::foreground(net, pixels).host();
     }
-    composite = crop_subject(raw, logits);
-    if (pixal) {
-        const Weights camera(models / "geometry_estimation/moge_2_vitl_normal_fp16.safetensors");
+    composite = crop_subject(raw, logits, job.fill);
+    if (job.pixal) {
+        const Weights camera(job.camera);
         vision::Net net(camera);
         fov = vision::moge_fov(net, vision::upload(composite, 1024 * 1024, 3));
         std::cerr << "MoGe horizontal FOV: " << fov * 180 / std::numbers::pi << " degrees\n";
     }
-    if (!stages.empty()) {
-        write_f32(stages / "composite.safetensors", "composite", {1024, 1024, 3}, composite);
-        if (pixal) write_f32(stages / "fov.safetensors", "fov", {1}, {&fov, 1});
+    if (!job.stages.empty()) {
+        write_f32(job.stages / "composite.safetensors", "composite", {1024, 1024, 3}, composite);
+        if (job.pixal) write_f32(job.stages / "fov.safetensors", "fov", {1}, {&fov, 1});
     }
 }
 

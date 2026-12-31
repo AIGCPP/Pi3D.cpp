@@ -1,5 +1,10 @@
 #include "cascade.hpp"
 #include "structure.hpp"
+#include "vision.hpp"
+
+#include <cuda_runtime.h>
+#include <nlohmann/json.hpp>
+#include <unordered_map>
 
 #include <charconv>
 #include <cmath>
@@ -9,6 +14,7 @@
 
 namespace {
 constexpr const char* usage = R"(Usage:
+  pi3d probe
   pi3d image trellis|pixal MODELS_DIR IMAGE OUTPUT.glb
              [--resolution 512|1024] [--texture 1024|2048|4096] [--seed 42]
              [--faces 180000] [--vram-mib N] [--stages NEW_DIR]
@@ -24,6 +30,10 @@ constexpr const char* usage = R"(Usage:
               [--resolution 512|1024] [--faces 180000] [--vram-mib N]
 
 Batch-one TRELLIS.2 or Pixal3D inference. Weights, features and latents use safetensors.
+probe runs a CUDA kernel and reports its device and available memory as JSON.
+image and paint also accept --preview NEW.png (768x768 model render), --fill 0.5..1
+(subject fraction, default 1/1.1) and repeatable --weight BASENAME.safetensors=ABSOLUTE_PATH
+to use individual files in place of the corresponding files in MODELS_DIR.
 image reconstructs a PNG or JPEG as a Y-up GLB with embedded base color, ORM and normal maps.
 paint reuses the shape saved by image or mesh, without writing into STAGES_DIR. Match the
 family, --resolution and --faces used for the original mesh. Texture size defaults to 2048.
@@ -49,6 +59,26 @@ template <class T> T number(std::string_view text, T min, T max) {
         throw std::invalid_argument("invalid numeric argument: " + std::string(text));
     return v;
 }
+
+void probe() {
+    int id = 0;
+    cudaDeviceProp device{};
+    pi3d::check(cudaGetDevice(&id));
+    pi3d::check(cudaGetDeviceProperties(&device, id));
+    // A driver can enumerate an adapter even if this build cannot run kernels on it.
+    const float input = 0;
+    auto pixel = pi3d::vision::upload({&input, 1}, 1, 1);
+    pi3d::vision::activate(pixel, pi3d::vision::Activation::sigmoid);
+    if (pixel.host()[0] != .5f) throw std::runtime_error("CUDA kernel probe failed");
+    std::size_t free, total;
+    pi3d::check(cudaMemGetInfo(&free, &total));
+    const nlohmann::json result{{"protocol", 1},
+                                {"cuda", true},
+                                {"device", device.name},
+                                {"vramMiB", total >> 20},
+                                {"freeMiB", free >> 20}};
+    std::cout << result.dump() << '\n';
+}
 } // namespace
 
 int main(int argc, char** argv) {
@@ -56,6 +86,10 @@ int main(int argc, char** argv) {
         const std::string_view command = argc > 1 ? argv[1] : "";
         if (command == "--help") {
             std::cout << usage;
+            return 0;
+        }
+        if (command == "probe" && argc == 2) {
+            probe();
             return 0;
         }
         if (command == "inspect" && argc == 3) {
@@ -73,12 +107,21 @@ int main(int argc, char** argv) {
             const std::string_view family = argv[2];
             if ((saved || native) && family != "trellis" && family != "pixal")
                 throw std::invalid_argument("expected trellis or pixal");
+            std::unordered_map<std::string, std::filesystem::path*> defaults;
             if (native) {
-                job.models = argv[3];
-                job.weights = job.models / "diffusion_models" /
-                              (family == "pixal" ? "pixal3d_int8_convrot.safetensors"
-                                                 : "trellis_2_int8_convrot.safetensors");
-                job.vae = job.models / "vae/trellis_2_shape_vae_bf16.safetensors";
+                const std::filesystem::path root(argv[3]);
+                job.pixal = family == "pixal";
+                job.weights =
+                    root / "diffusion_models" /
+                    (job.pixal ? "pixal3d_int8_convrot.safetensors" : "trellis_2_int8_convrot.safetensors");
+                job.vae = root / "vae/trellis_2_shape_vae_bf16.safetensors";
+                job.texture_vae = root / "vae/trellis_2_texture_vae_bf16.safetensors";
+                job.vision = root / "clip_vision/dino_v3_L_naf_fp32.safetensors";
+                job.foreground = root / "background_removal/birefnet.safetensors";
+                if (job.pixal) job.camera = root / "geometry_estimation/moge_2_vitl_normal_fp16.safetensors";
+                for (auto* file :
+                     {&job.weights, &job.vae, &job.texture_vae, &job.vision, &job.foreground, &job.camera})
+                    if (!file->empty()) defaults.emplace(file->filename().string(), file);
                 job.image = argv[4];
                 if (job.image.empty()) throw std::invalid_argument("empty image path");
                 if (paint) {
@@ -104,7 +147,22 @@ int main(int argc, char** argv) {
                     job.budget = std::size_t(number(argv[i + 1], 1, 1048576)) << 20;
                 else if (option == "--faces")
                     job.faces = number<std::uint32_t>(argv[i + 1], 1, UINT32_MAX);
-                else if (native && option == "--texture") {
+                else if (native && option == "--fill")
+                    job.fill = number(argv[i + 1], .5, 1.);
+                else if (native && option == "--preview") {
+                    job.preview = argv[i + 1];
+                    if (job.preview.empty()) throw std::invalid_argument("empty preview path");
+                } else if (native && option == "--weight") {
+                    const std::string argument(argv[i + 1]);
+                    const auto eq = argument.find('=');
+                    const auto name = argument.substr(0, eq);
+                    auto target = defaults.extract(name);
+                    if (eq == std::string::npos || target.empty())
+                        throw std::invalid_argument("expected one override per model file");
+                    const std::filesystem::path path(argument.substr(eq + 1));
+                    if (!path.is_absolute()) throw std::invalid_argument("weight override must be absolute");
+                    *target.mapped() = path;
+                } else if (native && option == "--texture") {
                     job.texture = number(argv[i + 1], 1024, 4096);
                     if (job.texture != 1024 && job.texture != 2048 && job.texture != 4096)
                         throw std::invalid_argument("texture must be 1024, 2048 or 4096");

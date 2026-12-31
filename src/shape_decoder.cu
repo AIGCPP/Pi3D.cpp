@@ -102,9 +102,7 @@ struct Grid {
 void convnext(VaeOps& ops, const Grid& g, const std::string& name, int width) {
     auto h = ops.conv(name + ".conv", g.x.get(), g.rows, width, width, 0, g.map.get());
     ops.norm(name + ".norm", h.get(), g.rows, width, 1e-6f);
-    h = ops.linear(name + ".mlp.0", h.get(), g.rows, width, width * 4, true);
-    h = ops.linear(name + ".mlp.2", h.get(), g.rows, width * 4, width);
-    add(g.rows * width, g.x.get(), h.get());
+    ops.residual_mlp(name + ".mlp", h.get(), g.x.get(), g.rows, width);
 }
 
 __global__ void mark_children(int n, const float* logits, const std::uint8_t* guide, int* offsets) {
@@ -157,20 +155,6 @@ __global__ void subdivide(int n, const Cell* parents, const int* offsets, Cell* 
     if (slots) slots[row] = i;
 }
 
-__global__ void refine_map(int count, const int* parents, const int* slots, const int* offsets, int* map) {
-    const int i = blockIdx.x * threads + threadIdx.x;
-    if (i >= count) return;
-    const int slot = slots[i / 27], tap = i % 27;
-    // Adding two to (child bit + signed displacement) makes the quotient the parent
-    // tap in [0,2] and leaves the neighboring child's low bit unchanged.
-    const int x = (slot & 1) + tap / 9 + 1;
-    const int y = ((slot >> 1) & 1) + tap / 3 % 3 + 1;
-    const int z = ((slot >> 2) & 1) + tap % 3 + 1;
-    const int parent = parents[slot / 8 * 27 + x / 2 * 9 + y / 2 * 3 + z / 2];
-    const int child = parent * 8 + (x & 1) + 2 * (y & 1) + 4 * (z & 1);
-    map[i] = parent < 0 || offsets[child] == offsets[child + 1] ? -1 : offsets[child];
-}
-
 __global__ void gather(int count, int width, const int* slots, const float* packed, float* out) {
     const int i = blockIdx.x * threads + threadIdx.x;
     if (i < count) out[i] = packed[slots[i / width] * width + i % width];
@@ -184,7 +168,7 @@ __global__ void add_skip(int count, float* out, const float* skip) {
 
 using Masks = Subdivision::value_type;
 
-void upsample(VaeOps& ops, Grid& g, const std::string& name, int width, bool stop, Masks* capture,
+void upsample(VaeOps& ops, Grid& g, const std::string& name, int width, bool last, bool stop, Masks* capture,
               const Masks* guide) {
     const int rows = g.rows, out = width / 2;
     VaeOps::Features logits;
@@ -215,28 +199,25 @@ void upsample(VaeOps& ops, Grid& g, const std::string& name, int width, bool sto
     g.rows = next;
     if (stop) return;
 
-    auto unpack = [&](const float* packed, int channels) {
-        const int count = next * channels;
-        auto h = ops.allocate<float>(count);
-        gather<<<blocks(count), threads>>>(count, channels, slots.get(), packed, h.get());
-        check(cudaGetLastError());
-        return h;
-    };
-    auto skip = unpack(g.x.get(), width / 8);
-    ops.norm(name + ".norm1", g.x.get(), rows, width, 1e-6f, true);
-    auto packed = ops.conv(name + ".conv1", g.x.get(), rows, width, out * 8, 0, g.map.get());
-    g.x.reset();
-    auto h = unpack(packed.get(), out);
-    packed.reset();
-
-    auto map = ops.allocate<int>(next * 27);
-    refine_map<<<blocks(next * 27), threads>>>(next * 27, g.map.get(), slots.get(), offsets.get(), map.get());
+    const int count = next * (width / 8);
+    auto skip = ops.allocate<float>(count);
+    gather<<<blocks(count), threads>>>(count, width / 8, slots.get(), g.x.get(), skip.get());
     check(cudaGetLastError());
-    g.map = std::move(map);
-    slots.reset();
-    offsets.reset();
+    ops.norm(name + ".norm1", g.x.get(), rows, width, 1e-6f, true);
+    auto h =
+        ops.conv(name + ".conv1", g.x.get(), rows, width, out * 8, 0, g.map.get(), {next, offsets.get()});
+    g.x.reset();
+
+    // Only the final conv2 consumes the finest neighborhood, so never materialize that map.
+    VaeOps::Refinement children{slots.get(), offsets.get()};
+    if (!last) {
+        g.map = ops.refine_map(next, g.map.get(), children);
+        children = {};
+        slots.reset();
+        offsets.reset();
+    }
     ops.norm("", h.get(), next, out, 1e-6f, true);
-    g.x = ops.conv(name + ".conv2", h.get(), next, out, out, 0, g.map.get());
+    g.x = ops.conv(name + ".conv2", h.get(), next, out, out, 0, g.map.get(), {}, children);
     add_skip<<<blocks(next * out), threads>>>(next * out, g.x.get(), skip.get());
     check(cudaGetLastError());
 }
@@ -260,12 +241,12 @@ std::vector<Cell> decode_sparse(const Weights& vae, std::span<const Cell> cells,
         if (guide && (*guide)[stage].size() != std::size_t(g.rows))
             throw std::invalid_argument("texture guide parent count mismatch at stage " +
                                         std::to_string(stage));
-        // The MLP and packed C2S convolution both expand to four times the stage width.
+        // At most eight children per parent, each with half the stage width.
         if (g.rows > (INT_MAX - threads) / (4 * width)) throw std::runtime_error("sparse grid too large");
         const auto root = prefix + ".blocks." + std::to_string(stage) + ".";
         for (int j = 0; j < depth[stage]; ++j)
             convnext(ops, g, root + std::to_string(j), width);
-        upsample(ops, g, root + std::to_string(depth[stage]), width, !values && stage == 3,
+        upsample(ops, g, root + std::to_string(depth[stage]), width, stage == 3, !values && stage == 3,
                  capture ? &(*capture)[stage] : nullptr, guide ? &(*guide)[stage] : nullptr);
         width /= 2;
     }
@@ -289,8 +270,11 @@ std::vector<Cell> decode_sparse(const Weights& vae, std::span<const Cell> cells,
 Field decode_shape(const Weights& vae, std::span<const Cell> cells, std::span<const float> samples,
                    int resolution, bool coordinates_only, std::size_t budget, Subdivision* guide) {
     Field result;
-    result.cells = decode_sparse(vae, cells, samples, resolution, budget,
-                                 coordinates_only ? nullptr : &result.logits, guide, nullptr);
+    Subdivision captured;
+    result.cells =
+        decode_sparse(vae, cells, samples, resolution, budget, coordinates_only ? nullptr : &result.logits,
+                      guide ? &captured : nullptr, nullptr);
+    if (guide) *guide = std::move(captured);
     return result;
 }
 

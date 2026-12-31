@@ -3,6 +3,7 @@
 #include "structure.hpp"
 
 namespace pi3d {
+struct Reconstruction;
 // Hold the crop and one vision pass on the host, never the multi-GiB dense NAF field.
 class Encoder {
     Weights weights;
@@ -11,8 +12,7 @@ class Encoder {
     int cached_side = 0;
 
   public:
-    Encoder(const std::filesystem::path& models, const std::filesystem::path& image, bool pixal,
-            std::size_t budget, const std::filesystem::path& stages);
+    explicit Encoder(const Reconstruction& job);
     Condition condition(const Model& model, std::span<const Cell> cells, int resolution);
 };
 } // namespace pi3d

@@ -129,6 +129,12 @@ void alpha_crop(const fs::path& file) {
                 sample(crop, 512, 350) == 1,
             "Off-center crop, low alpha threshold or black padding");
 
+    const auto loose = crop_subject(image, {}, .5);
+    const auto tight = crop_subject(image, {}, 1);
+    require(sample(loose, 200, 512) == 0 && sample(loose, 300, 512) == 1 && sample(tight, 8, 512) == 1 &&
+                sample(tight, 512, 200) == 0,
+            "Subject fill must change framing without stretching the image");
+
     Image hollow{64, 64, std::vector<float>(64 * 64 * 3, 1), std::vector<float>(64 * 64, 1)};
     for (int y = 16; y < 48; ++y)
         std::fill_n(hollow.alpha.begin() + y * 64 + 16, 32, 0.f);

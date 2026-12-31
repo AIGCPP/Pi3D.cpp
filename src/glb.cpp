@@ -415,7 +415,8 @@ void write_textured_glb(const std::filesystem::path& output, const Atlas& atlas,
 }
 
 void write_material(const std::filesystem::path& output, Mesh mesh, std::size_t target,
-                    const MaterialField& material, int side) {
+                    const MaterialField& material, int side, const std::filesystem::path& preview,
+                    bool pixal) {
     compact(mesh);
     orient(mesh);
     Mesh low = mesh;
@@ -426,5 +427,13 @@ void write_material(const std::filesystem::path& output, Mesh mesh, std::size_t 
     std::cerr << "baking base color, ORM and normals\n";
     const auto maps = bake(atlas, material, mesh, side);
     write_textured_glb(output, atlas, maps);
+    if (!preview.empty()) {
+        try {
+            write_preview(preview, atlas, maps, pixal);
+        } catch (...) {
+            std::filesystem::remove(output);
+            throw;
+        }
+    }
 }
 } // namespace pi3d
