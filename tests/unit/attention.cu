@@ -184,6 +184,10 @@ void run(cublasHandle_t handle, int queries, int keys, bool self) {
         }
     }
 
+    // A zero query gain makes one head exactly uniform. Its output is sensitive
+    // to reassociation even when a split reduction passes the tolerance checks.
+    constexpr int uniform = 9;
+    if (self) std::fill_n(input.gamma_q.begin() + uniform * dim, dim, 0.f);
     const auto compact = pi3d::attention_workspace(queries, keys);
     if (compact > 64 * 1024 * 1024) throw std::runtime_error("attention workspace exceeds 64 MiB");
     const bool expanded = self && queries > 8192;
@@ -205,8 +209,19 @@ void run(cublasHandle_t handle, int queries, int keys, bool self) {
         }
         if (!rejected) throw std::runtime_error("attention accepted undersized workspace");
     }
+    check(cudaMemset(scratch.get(), 0xff, bytes)); // NaNs expose reads past the last key.
     attend({scratch.get(), bytes / sizeof(float)});
 
+    if (self && queries > 2048) {
+        std::array<float, dim> actual;
+        check(cudaMemcpy(actual.data(), output.get() + uniform * dim, sizeof(actual), cudaMemcpyDeviceToHost));
+        for (int i = 0; i < dim; ++i) {
+            float expected = 0;
+            for (int j = 0; j < keys; ++j)
+                expected = std::fma(1.f / keys, input.at(j, 2, uniform)[i], expected);
+            if (actual[i] != expected) throw std::runtime_error("self-attention changed key reduction order");
+        }
+    }
     auto probe = [&](int token, int h) {
         const auto expected = input.reference(token, h);
         std::array<float, dim> actual;
@@ -255,6 +270,8 @@ int main() {
         run(handle, tokens, 513, false);
         run(handle, tokens, tokens, true);
         run(handle, 1, 1, true);
+        run(handle, 2048, 2048, true);
+        run(handle, 2049, 2049, true);
         run(handle, 4101, 4101, true);
         run(handle, 8193, 8193, true);
         run(handle, 259, 4101, false);
