@@ -119,7 +119,7 @@ __global__ void bias_activation(int count, int width, float* y, const float* bia
 }
 
 __global__ void layer_norm(int width, const float* x, float* y, float eps, const float* shift,
-                           const float* scale, bool adaptive) {
+                           const float* scale, bool adaptive, bool silu) {
     x += blockIdx.x * width;
     y += blockIdx.x * width;
     float sum = 0.f;
@@ -135,7 +135,7 @@ __global__ void layer_norm(int width, const float* x, float* y, float eps, const
     for (int j = threadIdx.x; j < width; j += threads) {
         float a = (x[j] - mean) * rs;
         if (scale) a = shift[j] + a * (scale[j] + (adaptive ? 1.f : 0.f));
-        y[j] = a;
+        y[j] = silu ? a / (1.f + expf(-a)) : a;
     }
 }
 
@@ -186,8 +186,11 @@ void transpose(cublasHandle_t handle, int rows, int cols, const float* x, float*
 }
 
 void normalize(int rows, int width, const float* x, float* y, float eps, const float* shift,
-               const float* scale, bool adaptive) {
-    layer_norm<<<rows, threads>>>(width, x, y, eps, shift, scale, adaptive);
+               const float* scale, bool adaptive, bool silu) {
+    // The finest VAE levels have millions of short rows. Only omit whole empty warps;
+    // every contributing lane keeps the same inputs and FP32 reduction order.
+    const int lanes = width < threads ? (width + 31) / 32 * 32 : threads;
+    layer_norm<<<rows, lanes>>>(width, x, y, eps, shift, scale, adaptive, silu);
     check(cudaGetLastError());
 }
 void add(int count, float* x, const float* delta, const float* gate, int width) {

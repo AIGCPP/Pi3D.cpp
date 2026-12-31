@@ -47,7 +47,9 @@ run=$(mktemp -d) &&
 ```
 
 `shape` reads `1024-cells.safetensors` and `1024-slat.safetensors` and reports the decoded field's
-`cells` and `peak_bytes`, not a decode time. A 512-only run lacks these inputs. In both profiler modes,
+`cells`, `peak_bytes` and `decode_ms`. The timer covers one shape decode including parameter transfers
+and the return of host tensors, not the input file reads or meshing. A 512-only run lacks these inputs.
+In both profiler modes,
 `peak_bytes` is the high-water mark of live allocations tracked through the linked engine's `cudaMalloc`
 and `cudaFree` calls. It excludes the CUDA context and internal cuBLAS buffers.
 

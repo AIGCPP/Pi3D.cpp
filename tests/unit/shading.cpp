@@ -1,5 +1,6 @@
 #include "geometry/shading.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <iostream>
 #include <stdexcept>
@@ -68,6 +69,22 @@ void shading() {
         if (i % 3 || i >= 9) require(maps.orm[i] == 91, "changed a material channel or empty texel");
         if (i >= 9) require(maps.normal[i] == 77, "wrote a normal outside a UV island");
     }
+
+    // Coincident panels force overlapping subtrees without changing the first
+    // surface or the set of blocked directions. Every ray still counts only once.
+    for (int copy = 0; copy < 32; ++copy) {
+        panel(high, -1, 0, false);
+        panel(high, -1, -.025f, true);
+        panel(high, -1, .06f, true);
+        panel(high, 1, 0, false);
+    }
+    Maps deep = maps;
+    std::fill_n(deep.orm.begin(), 9, 0);
+    std::fill_n(deep.normal.begin(), 9, 0);
+    shade(atlas, high, samples, deep);
+    for (int i : {0, 3, 6})
+        require(deep.orm[i] == maps.orm[i], "overlapping subtrees changed sky visibility");
+    require(deep.normal == maps.normal, "deep projection changed the first visible surface");
 }
 } // namespace
 

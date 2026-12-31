@@ -1,9 +1,13 @@
 #include "geometry.hpp"
+#include "runtime/runtime.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <deque>
+#include <span>
 #include <stdexcept>
+#include <thread>
 
 namespace pi3d {
 namespace {
@@ -70,7 +74,7 @@ struct Volume {
         field.assign(plane * nz, band * band);
     }
 
-    void rasterize(Point a, Point b, Point c) {
+    void rasterize(Point a, Point b, Point c, int first, int last) {
         Triangle tri{(a - origin) * (1 / step), (b - origin) * (1 / step), (c - origin) * (1 / step)};
         if (tri.length2 <= 1e-20f) return;
         int lo[3], hi[3];
@@ -78,12 +82,64 @@ struct Volume {
             lo[i] = int(std::ceil(std::min({tri.a[i], tri.b[i], tri.c[i]}) - band));
             hi[i] = int(std::floor(std::max({tri.a[i], tri.b[i], tri.c[i]}) + band));
         }
-        for (int z = lo[2]; z <= hi[2]; ++z)
+        for (int z = std::max(first, lo[2]); z <= std::min(last, hi[2]); ++z)
             for (int y = lo[1]; y <= hi[1]; ++y)
                 for (int x = lo[0]; x <= hi[0]; ++x) {
                     auto& d = field[z * plane + y * nx + x];
                     d = std::min(d, tri.distance2({float(x), float(y), float(z)}));
                 }
+    }
+
+    void rasterize(const Mesh& grid) {
+        // Dual faces arrive in spatial runs. One Z interval per run avoids storing
+        // a separate face index for every slab touched by a wide triangle.
+        constexpr std::size_t batch = 32;
+        const auto faces = [&](std::size_t i) {
+            const auto start = i * batch;
+            return std::span(grid.faces).subspan(start, std::min(batch, grid.faces.size() - start));
+        };
+        struct Range {
+            int first, last;
+        };
+        std::vector<Range> ranges((grid.faces.size() + batch - 1) / batch);
+        const auto z = [&](float p) { return (p - origin[2]) * (1 / step); };
+        for (std::size_t i = 0; i < ranges.size(); ++i) {
+            if ((i & 511) == 0) checkpoint();
+            const auto run = faces(i);
+            float lo = grid.vertices[run.front()[0]][2], hi = lo;
+            for (const auto& f : run)
+                for (auto k : f) {
+                    lo = std::min(lo, grid.vertices[k][2]);
+                    hi = std::max(hi, grid.vertices[k][2]);
+                }
+            ranges[i] = {int(std::ceil(z(lo) - band)), int(std::floor(z(hi) + band))};
+        }
+
+        // A worker owns complete planes and visits faces in input order. No
+        // shared minima or changes to the floating-point distance calculation.
+        constexpr int depth = 8;
+        std::atomic<int> next{0};
+        auto work = [&, control = active] {
+            for (;;) {
+                const int first = next.fetch_add(depth, std::memory_order_relaxed);
+                if (first >= nz) return;
+                const int last = first + depth - 1;
+                for (std::size_t i = 0; i < ranges.size(); ++i) {
+                    if ((i & 511) == 0 && control.stop && control.stop(control.state)) return;
+                    if (ranges[i].first > last || ranges[i].last < first) continue;
+                    for (const auto& f : faces(i))
+                        rasterize(grid.vertices[f[0]], grid.vertices[f[1]], grid.vertices[f[2]], first, last);
+                }
+            }
+        };
+        const auto slabs = static_cast<unsigned>((nz + depth - 1) / depth);
+        const auto count = std::min({16u, std::thread::hardware_concurrency(), slabs});
+        std::vector<std::jthread> pool;
+        for (unsigned i = 1; i < count; ++i)
+            pool.emplace_back(work);
+        work();
+        pool.clear();
+        checkpoint();
     }
 
     void sign() {
@@ -184,8 +240,7 @@ struct Volume {
 Mesh solid_surface(const Mesh& grid) {
     if (grid.faces.empty() || grid.vertices.empty()) throw std::runtime_error("empty dual grid");
     Volume volume(grid);
-    for (const auto& f : grid.faces)
-        volume.rasterize(grid.vertices[f[0]], grid.vertices[f[1]], grid.vertices[f[2]]);
+    volume.rasterize(grid);
     volume.sign();
     return volume.extract();
 }

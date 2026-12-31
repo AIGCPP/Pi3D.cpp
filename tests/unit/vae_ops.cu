@@ -287,6 +287,33 @@ void residual_mlp(const pi3d::Weights& weights) {
     compare("residual MLP", dst.get(), expected);
 }
 
+void short_rows(const pi3d::Weights& weights) {
+    VaeOps ops(weights, 0);
+    for (const int width : {31, 33, 64, 128, 255, 257}) {
+        std::vector<float> values(width * 3);
+        std::vector<double> expected;
+        for (int row = 0; row < 3; ++row) {
+            auto* x = values.data() + row * width;
+            double sum = 0, squares = 0;
+            for (int i = 0; i < width; ++i) {
+                x[i] = row == 0 ? 1.f : float((i * 3 % 19) - 9) * .125f;
+                if (row == 2 && i == width - 1) x[i] = 4.f;
+                sum += x[i];
+                squares += x[i] * x[i];
+            }
+            const double mean = sum / width;
+            const double deviation = std::sqrt(squares / width - mean * mean + 1e-6);
+            for (int i = 0; i < width; ++i) {
+                const double z = (x[i] - mean) / deviation;
+                expected.push_back(z / (1. + std::exp(-z)));
+            }
+        }
+        auto input = upload(ops, values);
+        ops.norm("", input.get(), 3, width, 1e-6f, true);
+        compare("SiLU after normalization", input.get(), expected);
+    }
+}
+
 void affine(const pi3d::Weights& weights) {
     VaeOps ops(weights, 0);
     const std::vector<float> x{2.f, -.5f, 1.f, -.75f, -.75f, -.75f, 1.f, 1.125f, 1.25f};
@@ -336,6 +363,7 @@ int main() try {
     convolution(weights, true);
     compact_convolution(weights);
     residual_mlp(weights);
+    short_rows(weights);
     affine(weights);
     return 0;
 } catch (const std::exception& e) {

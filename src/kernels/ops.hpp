@@ -24,7 +24,7 @@ void dense(cublasHandle_t handle, int rows, int inputs, int outputs, const float
            const float* bias, float* y, bool silu = false);
 void transpose(cublasHandle_t handle, int rows, int cols, const float* x, float* out);
 void normalize(int rows, int width, const float* x, float* y, float eps, const float* shift = nullptr,
-               const float* scale = nullptr, bool adaptive = false);
+               const float* scale = nullptr, bool adaptive = false, bool silu = false);
 void add(int count, float* x, const float* delta, const float* gate = nullptr, int width = 0);
 // Copy a single row to the host only if every row is finite and bit-identical. Scratch holds one device int.
 std::vector<float> uniform_row(int rows, int width, const float* x, void* scratch);

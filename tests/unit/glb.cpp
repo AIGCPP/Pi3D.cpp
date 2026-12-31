@@ -259,6 +259,24 @@ void solid(const fs::path& path) {
     check(mesh.faces.size() + 4 == 2 * mesh.vertices.size(), "Beam surface was not welded");
 }
 
+void separated_sheets() {
+    Mesh grid;
+    for (unsigned i = 0; i <= 40; ++i) {
+        const float z = float(i);
+        grid.vertices.insert(grid.vertices.end(), {{0, 0, z}, {1, 0, z}, {0, 1, z}});
+        grid.faces.push_back({3 * i, 3 * i + 1, 3 * i + 2});
+    }
+    const auto ordered = pi3d::solid_surface(grid);
+    for (unsigned i = 0; i < grid.faces.size(); ++i)
+        check(std::any_of(ordered.vertices.begin(), ordered.vertices.end(),
+                          [i](Point p) { return std::abs(p[2] - float(i)) < .2f; }),
+              "A separated sheet disappeared from the surface");
+    std::reverse(grid.faces.begin(), grid.faces.end());
+    const auto reversed = pi3d::solid_surface(grid);
+    check(ordered.vertices == reversed.vertices && ordered.faces == reversed.faces,
+          "Reordering separated sheets changed the solid surface");
+}
+
 void simplify(const fs::path& path) {
     Mesh plane;
     for (unsigned y = 0; y <= 16; ++y)
@@ -313,6 +331,7 @@ int main() try {
     non_manifold(temp.path / "fan.glb");
     simplify(temp.path / "simplified.glb");
     solid(temp.path / "solid.glb");
+    separated_sheets();
     textured(temp.path / "textured.glb");
     invalid(temp.path / "bad.glb");
     return 0;
