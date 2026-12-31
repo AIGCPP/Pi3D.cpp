@@ -187,36 +187,46 @@ void attention(cublasHandle_t handle, float* query, float* key_value, int query_
 
     const float scale = 1.0f / std::sqrt(float(dim));
     const float zero = 0.0f, one = 1.0f;
-    for (int offset = 0; offset < width; offset += batch * dim) {
-        for (int start = 0; start < query_tokens; start += tile) {
-            const int rows = std::min(tile, query_tokens - start);
-            const long long score_stride = 1LL * rows * pitch;
-            // Column-major views: K^T Q gives [keys,rows] per head. The batch
-            // stride steps between heads, the leading dimensions between tokens.
-            check(cublasSgemmStridedBatched(handle, CUBLAS_OP_T, CUBLAS_OP_N, context_tokens, rows, dim,
-                                            &scale, key + offset, kv_pitch, dim,
-                                            query + start * q_pitch + offset, q_pitch, dim, &zero, scores,
-                                            pitch, score_stride, batch),
-                  "attention scores");
-            if (context_tokens <= threads)
-                softmax<1><<<rows * batch, threads, 0, stream>>>(scores, context_tokens, pitch);
-            else if (context_tokens <= 4 * threads)
-                softmax<4><<<rows * batch, threads, 0, stream>>>(scores, context_tokens, pitch);
-            else if (context_tokens <= 16 * threads)
-                softmax<16><<<rows * batch, threads, 0, stream>>>(scores, context_tokens, pitch);
-            else if (context_tokens <= 32 * threads)
-                softmax<32><<<rows * batch, threads, 0, stream>>>(scores, context_tokens, pitch);
-            else if (context_tokens <= 64 * threads)
-                softmax<64><<<rows * batch, threads, 0, stream>>>(scores, context_tokens, pitch);
-            else
-                softmax_long<<<rows * batch, threads, 0, stream>>>(scores, context_tokens, pitch);
-            check(cudaGetLastError(), "attention softmax");
-            check(cublasSgemmStridedBatched(handle, CUBLAS_OP_N, CUBLAS_OP_N, dim, rows, context_tokens, &one,
-                                            value + offset, kv_pitch, dim, scores, pitch, score_stride, &zero,
-                                            out + start * width + offset, width, dim, batch),
-                  "attention values");
-        }
+    auto product = [&](int offset, int start, int rows, int batch) {
+        const long long score_stride = 1LL * rows * pitch;
+        // Column-major views: K^T Q gives [keys,rows] per head. The batch
+        // stride steps between heads, the leading dimensions between tokens.
+        check(cublasSgemmStridedBatched(handle, CUBLAS_OP_T, CUBLAS_OP_N, context_tokens, rows, dim, &scale,
+                                        key + offset, kv_pitch, dim, query + start * q_pitch + offset,
+                                        q_pitch, dim, &zero, scores, pitch, score_stride, batch),
+              "attention scores");
+        if (context_tokens <= threads)
+            softmax<1><<<rows * batch, threads, 0, stream>>>(scores, context_tokens, pitch);
+        else if (context_tokens <= 4 * threads)
+            softmax<4><<<rows * batch, threads, 0, stream>>>(scores, context_tokens, pitch);
+        else if (context_tokens <= 16 * threads)
+            softmax<16><<<rows * batch, threads, 0, stream>>>(scores, context_tokens, pitch);
+        else if (context_tokens <= 32 * threads)
+            softmax<32><<<rows * batch, threads, 0, stream>>>(scores, context_tokens, pitch);
+        else if (context_tokens <= 64 * threads)
+            softmax<64><<<rows * batch, threads, 0, stream>>>(scores, context_tokens, pitch);
+        else
+            softmax_long<<<rows * batch, threads, 0, stream>>>(scores, context_tokens, pitch);
+        check(cudaGetLastError(), "attention softmax");
+        check(cublasSgemmStridedBatched(handle, CUBLAS_OP_N, CUBLAS_OP_N, dim, rows, context_tokens, &one,
+                                        value + offset, kv_pitch, dim, scores, pitch, score_stride, &zero,
+                                        out + start * width + offset, width, dim, batch),
+              "attention values");
+    };
+
+    // Reuse the idle MLP span to read a pair of image heads once for all complete tiles.
+    // Keep the original GEMM shape for the tail: very short products can round differently.
+    const int whole = query_tokens / tile * tile;
+    int first = 0;
+    if (!self && context_tokens > dense_tokens && batch == heads && whole / tile > heads / 2 &&
+        std::size_t(whole) * 2 * pitch <= scratch.size()) {
+        for (int offset = 0; offset < width; offset += 2 * dim)
+            product(offset, 0, whole, 2);
+        first = whole;
     }
+    for (int offset = 0; offset < width; offset += batch * dim)
+        for (int start = first; start < query_tokens; start += tile)
+            product(offset, start, std::min(tile, query_tokens - start), batch);
 }
 
 } // namespace pi3d

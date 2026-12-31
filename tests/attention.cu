@@ -105,7 +105,7 @@ struct Inputs {
     }
 };
 
-void run(cublasHandle_t handle, int queries, int keys, bool self) {
+Inputs random_inputs(int queries, int keys, bool self) {
     std::mt19937 generator(1234);
     auto random = [&](int count) {
         std::vector<float> data(count);
@@ -113,13 +113,50 @@ void run(cublasHandle_t handle, int queries, int keys, bool self) {
             x = float(generator()) * 0x1p-31f - 1.0f;
         return data;
     };
-    Inputs input{keys,
-                 self,
-                 random(queries * width * (self ? 3 : 1)),
-                 random(self ? 0 : keys * width * 2),
-                 random(width),
-                 random(width),
-                 {}};
+    return {keys,
+            self,
+            random(queries * width * (self ? 3 : 1)),
+            random(self ? 0 : keys * width * 2),
+            random(width),
+            random(width),
+            {}};
+}
+
+void compare_cross_workspaces(cublasHandle_t handle) {
+    constexpr int queries = 2049, keys = 4101;
+    const auto input = random_inputs(queries, keys, false);
+    auto gq = upload(input.gamma_q), gk = upload(input.gamma_k);
+    // Enough for a pair of heads including the last row, but not all heads.
+    constexpr std::size_t expanded = 17 * 1024 * 1024;
+    auto scratch = allocate(expanded * sizeof(float));
+    auto attend = [&](std::size_t scores) {
+        // Both projections are normalized in place.
+        auto q = upload(input.query), kv = upload(input.kv);
+        auto output = allocate(queries * width * sizeof(float));
+        pi3d::attention(handle, q.get(), kv.get(), queries, keys, nullptr, gq.get(), gk.get(), output.get(),
+                        {scratch.get(), scores});
+        return output;
+    };
+    auto compact = attend(pi3d::attention_workspace(queries, keys) / sizeof(float));
+    auto larger = attend(expanded);
+    for (int token : {0, 255, 256, 1535, 1536, queries - 2, queries - 1}) {
+        std::array<float, width> a, b;
+        check(cudaMemcpy(a.data(), compact.get() + token * width, width * sizeof(float),
+                         cudaMemcpyDeviceToHost));
+        check(cudaMemcpy(b.data(), larger.get() + token * width, width * sizeof(float),
+                         cudaMemcpyDeviceToHost));
+        for (int i = 0; i < width; ++i) {
+            if (a[i] != b[i]) {
+                std::cerr << "cross token=" << token << " head=" << i / dim << " dim=" << i % dim
+                          << " compact " << a[i] << ", expanded " << b[i] << '\n';
+                throw std::runtime_error("cross-attention changed with workspace size");
+            }
+        }
+    }
+}
+
+void run(cublasHandle_t handle, int queries, int keys, bool self) {
+    auto input = random_inputs(queries, keys, self);
     if (self && queries != tokens) {
         input.xyz.resize(3 * queries);
         for (int t = 0; t < queries; ++t) {
@@ -221,6 +258,7 @@ int main() {
         run(handle, 4101, 4101, true);
         run(handle, 8193, 8193, true);
         run(handle, 259, 4101, false);
+        compare_cross_workspaces(handle);
         run(handle, 3, 9999, false);
         run(handle, 773, 10905, false);
         run(handle, 641, 12257, false);
