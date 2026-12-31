@@ -19,10 +19,9 @@ for family in trellis pixal; do
         if [[ $stage == sample ]]; then options=(--steps 12); fi
         name=$out/$family-$stage
         "$bin" "$stage" "$weights" "$input" "$name.safetensors" "${options[@]}"
-        if [[ $stage == predict ]]; then
-            "$bin" predict "$weights" "$input" "$name-streamed.safetensors" "${options[@]}" --vram-mib 512
-            cmp "$name.safetensors" "$name-streamed.safetensors"
-        fi
+        # Sampling also exercises the unconditional rows when different layers share a weight slot.
+        "$bin" "$stage" "$weights" "$input" "$name-streamed.safetensors" "${options[@]}" --vram-mib 512
+        cmp "$name.safetensors" "$name-streamed.safetensors"
         python "$tools/reference.py" --comfy "$comfy" --weights "$weights" --input "$input" \
             --output "$name-reference.safetensors" "${options[@]}" --compare "$name.safetensors"
     done
