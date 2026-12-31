@@ -163,12 +163,16 @@ void export_shape(const Reconstruction& job, bool pixal) {
 
 void reconstruct(const Reconstruction& job) {
     if (fs::exists(job.output)) throw std::runtime_error("output already exists: " + job.output.string());
+    if (!job.preview.empty() && (job.preview == job.output || fs::exists(job.preview)))
+        throw std::runtime_error("preview requires a separate new path");
     const Weights weights(job.weights), vae(job.vae);
     const bool pixal = weights.contains("model.structure_model.blocks.0.cross_attn.proj_linear.weight");
+    if (!job.image.empty() && job.pixal != pixal)
+        throw std::runtime_error("diffusion weights do not match selected model family");
     if (!job.stages.empty() && !fs::create_directories(job.stages))
         throw std::runtime_error("use a new directory for --stages");
     std::optional<Encoder> encoder;
-    if (!job.image.empty()) encoder.emplace(job.models, job.image, pixal, job.budget, job.stages);
+    if (!job.image.empty()) encoder.emplace(job);
     auto shape = job.reuse.empty() ? generate(job, weights, vae, encoder ? &*encoder : nullptr)
                                    : restore(job.reuse, job.resolution);
     Subdivision guide;
@@ -190,8 +194,8 @@ void reconstruct(const Reconstruction& job) {
     if (!job.stages.empty())
         write_f32(job.stages / "texture-slat.safetensors", "samples", {1, 32, shape.cells.size(), 1},
                   samples);
-    const Weights decoder(job.models / "vae/trellis_2_texture_vae_bf16.safetensors");
+    const Weights decoder(job.texture_vae);
     auto material = decode_texture(decoder, shape.cells, samples, guide, job.resolution, pixal, job.budget);
-    write_material(job.output, std::move(mesh), job.faces, material, job.texture);
+    write_material(job.output, std::move(mesh), job.faces, material, job.texture, job.preview, pixal);
 }
 } // namespace pi3d

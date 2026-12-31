@@ -279,7 +279,8 @@ std::vector<float> mask_input(const Image& image) {
     return pixels;
 }
 
-std::vector<float> crop_subject(const Image& image, std::span<const float> logits) {
+std::vector<float> crop_subject(const Image& image, std::span<const float> logits, double fill) {
+    if (!(fill >= .5 && fill <= 1)) throw std::invalid_argument("subject fill must be between 0.5 and 1");
     validate(image);
     int w = image.width, h = image.height;
     std::vector<float> prediction;
@@ -330,7 +331,7 @@ std::vector<float> crop_subject(const Image& image, std::span<const float> logit
     int left = 0, top = 0, crop_w = w, crop_h = h;
     if (!fg.empty()) {
         const int extent = 1 + std::max(fg.right - fg.left, fg.bottom - fg.top);
-        const int half = (int(extent * 1.1) + 1) / 2;
+        const int half = (int(extent * (1 / fill)) + 1) / 2;
         left = int((fg.left + fg.right) * .5 - half);
         top = int((fg.top + fg.bottom) * .5 - half);
         crop_w = crop_h = 2 * half;
