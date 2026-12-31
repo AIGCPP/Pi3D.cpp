@@ -12,8 +12,8 @@ class Layout {
     std::string root;
 
   public:
-    Layout(const Weights& file, Pack& pack, const std::string& prefix = "")
-        : file(file), pack(pack), root("model.structure_model." + prefix) {}
+    Layout(const Weights& file, Pack& pack, const std::string& prefix)
+        : file(file), pack(pack), root(prefix) {}
 
     Slot take(const std::string& key, const std::vector<std::size_t>& shape, const char* type = "BF16") {
         const auto& tensor = file.at(root + key);
@@ -41,10 +41,18 @@ class Layout {
 };
 } // namespace
 
-Model::Model(const std::filesystem::path& path) : file(path) {
+Model::Model(const Weights& file, Stage stage) : file(file), stage(stage) {
+    const bool structure = stage == Stage::structure;
+    const std::string prefix = structure                  ? "model.structure_model."
+                               : stage == Stage::shape512 ? "model.img2shape_512."
+                                                          : "model.img2shape.";
     pixal = file.contains("model.structure_model.blocks.0.cross_attn.proj_linear.weight");
-    context_tokens = pixal ? 5 : 1029;
-    Layout global(file, shared);
+    if (pixal != file.contains(prefix + "blocks.0.cross_attn.proj_linear.weight"))
+        throw std::runtime_error("inconsistent projection heads: " + prefix);
+    channels = structure ? 8 : 32;
+    projection_width = structure ? feature_width : 2 * feature_width;
+    context_tokens = pixal ? 5 : (stage == Stage::shape1024 ? 4101 : 1029);
+    Layout global(file, shared, prefix);
     input = global.matrix("input_layer", channels, width, false);
     output = global.matrix("out_layer", width, channels, false);
     time_in = global.matrix("t_embedder.mlp.0", 256, width, false);
@@ -53,7 +61,7 @@ Model::Model(const std::filesystem::path& path) : file(path) {
     const std::string cross = pixal ? "cross_attn.cross_attn_block." : "cross_attn.";
     for (int i = 0; i < blocks; ++i) {
         auto& b = layers[i];
-        Layout l(file, b.pack, "blocks." + std::to_string(i) + ".");
+        Layout l(file, b.pack, prefix + "blocks." + std::to_string(i) + ".");
         b.modulation = l.take("modulation", {6 * width});
         b.shift = l.take("norm2.bias", {width});
         b.gain = l.take("norm2.weight", {width});
@@ -66,11 +74,11 @@ Model::Model(const std::filesystem::path& path) : file(path) {
         b.q = l.matrix(cross + "to_q", width, width);
         b.kv = l.matrix(cross + "to_kv", feature_width, 2 * width);
         b.cross_out = l.matrix(cross + "to_out", width, width);
-        if (pixal) b.project = l.matrix("cross_attn.proj_linear", feature_width, width);
+        if (pixal) b.project = l.matrix("cross_attn.proj_linear", projection_width, width);
         b.up = l.matrix("mlp.mlp.0", width, expansion);
         b.down = l.matrix("mlp.mlp.2", expansion, width);
     }
-    if (file.contains("model.structure_model.blocks.30.modulation"))
-        throw std::runtime_error("unsupported structure network depth");
+    if (file.contains(prefix + "blocks.30.modulation"))
+        throw std::runtime_error("unsupported flow network depth: " + prefix);
 }
 } // namespace pi3d

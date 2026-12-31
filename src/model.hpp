@@ -7,7 +7,8 @@
 #include <vector>
 
 namespace pi3d {
-constexpr int tokens = 16 * 16 * 16, width = 1536, expansion = 8192, channels = 8;
+enum class Stage { structure, shape512, shape1024 };
+constexpr int structure_tokens = 16 * 16 * 16, width = 1536, expansion = 8192;
 constexpr int feature_width = 1024, blocks = 30;
 
 struct Slot {
@@ -34,10 +35,11 @@ struct Block {
     Linear qkv, self_out, q, kv, cross_out, project, up, down;
 };
 struct Model {
-    explicit Model(const std::filesystem::path& path);
-    Weights file;
+    Model(const Weights& file, Stage stage);
+    const Weights& file;
+    Stage stage;
     bool pixal;
-    int context_tokens;
+    int context_tokens, channels, projection_width;
     Pack shared;
     Linear input, output, time_in, time_out, modulate;
     std::array<Block, blocks> layers{};

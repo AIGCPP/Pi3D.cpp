@@ -5,12 +5,13 @@
 
 namespace pi3d {
 
-std::size_t attention_workspace(int context_tokens);
+std::size_t attention_workspace(int query_tokens, int context_tokens);
 
-// Self: query is [4096,3,12,128] and key_value is null. Cross: query is
-// [4096,12,128] and key_value is [context_tokens,2,12,128]. Q and K are
-// modified in place. Both gains are [12,128]; out is [4096,12,128].
-void attention(cublasHandle_t handle, float* query, float* key_value, int context_tokens,
-               const float* gamma_q, const float* gamma_k, float* out, void* scratch);
+// Q, K lengths are each 1..65536. Self: Q == K, query [Q,3,12,128], key_value null;
+// xyz is device [Q,3] in grid coordinates, or null for the dense 16^3 grid.
+// Cross: query [Q,12,128], key_value [K,2,12,128], xyz null. Q and K projections
+// are modified in place. Both gains are [12,128]; out is [Q,12,128].
+void attention(cublasHandle_t handle, float* query, float* key_value, int query_tokens, int context_tokens,
+               const int* xyz, const float* gamma_q, const float* gamma_k, float* out, void* scratch);
 
 } // namespace pi3d

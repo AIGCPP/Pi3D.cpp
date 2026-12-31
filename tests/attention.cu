@@ -17,7 +17,7 @@ namespace {
 
 constexpr int tokens = 4096, heads = 12, dim = 128, width = heads * dim;
 using Head = std::array<double, dim>;
-using Buffer = std::unique_ptr<float, decltype(&cudaFree)>;
+template <typename T> using Buffer = std::unique_ptr<T, decltype(&cudaFree)>;
 
 void check(cudaError_t status) {
     if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
@@ -27,21 +27,21 @@ void check(cublasStatus_t status) {
     if (status != CUBLAS_STATUS_SUCCESS) throw std::runtime_error(cublasGetStatusString(status));
 }
 
-Buffer allocate(std::size_t bytes) {
+template <typename T = float> Buffer<T> allocate(std::size_t bytes) {
     void* ptr = nullptr;
     if (bytes) check(cudaMalloc(&ptr, bytes));
-    return {static_cast<float*>(ptr), cudaFree};
+    return {static_cast<T*>(ptr), cudaFree};
 }
 
-Buffer upload(const std::vector<float>& input) {
-    const auto bytes = input.size() * sizeof(float);
-    auto device = allocate(bytes);
+template <typename T> Buffer<T> upload(const std::vector<T>& input) {
+    const auto bytes = input.size() * sizeof(T);
+    auto device = allocate<T>(bytes);
     if (bytes) check(cudaMemcpy(device.get(), input.data(), bytes, cudaMemcpyHostToDevice));
     return device;
 }
 
 // Scalar double-precision reference, independent of the GPU tiling and reductions.
-Head normalized(const float* x, const float* gamma, int token, bool rotary) {
+Head normalized(const float* x, const float* gamma, int token, bool rotary, const std::vector<int>& xyz) {
     double sum = 0;
     for (int i = 0; i < dim; ++i)
         sum += double(x[i]) * x[i];
@@ -50,10 +50,12 @@ Head normalized(const float* x, const float* gamma, int token, bool rotary) {
     for (int i = 0; i < dim; ++i)
         result[i] = x[i] / rms * gamma[i];
     if (rotary) {
+        const int dense[] = {token / 256, token / 16 % 16, token % 16};
+        const int* pos = xyz.empty() ? dense : &xyz[token * 3];
         int i = 0;
-        for (int coord : {token / 256, token / 16 % 16, token % 16}) {
+        for (int axis = 0; axis < 3; ++axis) {
             for (int j = 0; j < 21; ++j, i += 2) {
-                const double angle = coord / std::pow(10000.0, j / 21.0);
+                const double angle = pos[axis] / std::pow(10000.0, j / 21.0);
                 const double c = std::cos(angle), s = std::sin(angle);
                 const double a = result[i], b = result[i + 1];
                 result[i] = c * a - s * b;
@@ -68,6 +70,7 @@ struct Inputs {
     int keys;
     bool self;
     std::vector<float> query, kv, gamma_q, gamma_k;
+    std::vector<int> xyz;
 
     const float* at(int token, int part, int h) const {
         if (self) return &query[((3 * token + part) * heads + h) * dim];
@@ -76,10 +79,10 @@ struct Inputs {
     }
 
     Head reference(int token, int h) const {
-        const auto q = normalized(at(token, 0, h), &gamma_q[h * dim], token, self);
+        const auto q = normalized(at(token, 0, h), &gamma_q[h * dim], token, self, xyz);
         std::vector<double> scores(keys);
         for (int j = 0; j < keys; ++j) {
-            const auto k = normalized(at(j, 1, h), &gamma_k[h * dim], j, self);
+            const auto k = normalized(at(j, 1, h), &gamma_k[h * dim], j, self, xyz);
             double dot = 0;
             for (int i = 0; i < dim; ++i)
                 dot += q[i] * k[i];
@@ -101,7 +104,7 @@ struct Inputs {
     }
 };
 
-void run(cublasHandle_t handle, int keys, bool self) {
+void run(cublasHandle_t handle, int queries, int keys, bool self) {
     std::mt19937 generator(1234);
     auto random = [&](int count) {
         std::vector<float> data(count);
@@ -111,10 +114,22 @@ void run(cublasHandle_t handle, int keys, bool self) {
     };
     Inputs input{keys,
                  self,
-                 random(tokens * width * (self ? 3 : 1)),
+                 random(queries * width * (self ? 3 : 1)),
                  random(self ? 0 : keys * width * 2),
                  random(width),
-                 random(width)};
+                 random(width),
+                 {}};
+    if (self && queries != tokens) {
+        input.xyz.resize(3 * queries);
+        for (int t = 0; t < queries; ++t) {
+            // Distinct, non-monotonic positions across a 64^3 grid.
+            const int pos = (7919 * t + 0x31efb) % (64 * 64 * 64);
+            input.xyz[t * 3] = pos / 4096;
+            input.xyz[t * 3 + 1] = pos / 64 % 64;
+            input.xyz[t * 3 + 2] = pos % 64;
+        }
+    }
+    const int aligned = std::min(0x357, queries - 1);
     for (int i = 0; i < width; ++i) {
         input.gamma_q[i] = 1.0f + 0.6f * input.gamma_q[i];
         input.gamma_k[i] = 0.9f + 0.5f * input.gamma_k[i];
@@ -127,27 +142,32 @@ void run(cublasHandle_t handle, int keys, bool self) {
             const int ch = 7 * dim + i;
             input.gamma_q[ch] = 5.0f;
             input.gamma_k[ch] = 3.0f;
-            input.kv[ch] = input.query[0x357 * width + ch];
+            input.kv[2 * (keys - 1) * width + ch] = input.query[aligned * width + ch];
         }
     }
 
-    const auto bytes = pi3d::attention_workspace(keys);
+    const auto bytes = pi3d::attention_workspace(queries, keys);
     if (bytes > 64 * 1024 * 1024) throw std::runtime_error("attention workspace exceeds 64 MiB");
     auto q = upload(input.query), kv = upload(input.kv);
     auto gq = upload(input.gamma_q), gk = upload(input.gamma_k);
-    auto output = allocate(tokens * width * sizeof(float)), scratch = allocate(bytes);
-    pi3d::attention(handle, q.get(), kv.get(), keys, gq.get(), gk.get(), output.get(), scratch.get());
+    auto xyz = upload(input.xyz);
+    auto output = allocate(queries * width * sizeof(float)), scratch = allocate(bytes);
+    pi3d::attention(handle, q.get(), kv.get(), queries, keys, xyz.get(), gq.get(), gk.get(), output.get(),
+                    scratch.get());
 
-    constexpr std::pair<int, int> probes[] = {{0, 0}, {255, 1}, {256, 3}, {0x357, 7}, {0xc4a, 4}, {4095, 11}};
+    const std::pair<int, int> probes[] = {{0, 0},       {255, 1},   {256, 3},
+                                          {aligned, 7}, {0xc4a, 4}, {queries - 1, 11}};
     for (auto [token, h] : probes) {
+        if (token >= queries) continue;
         const auto expected = input.reference(token, h);
         std::array<float, dim> actual;
         check(cudaMemcpy(actual.data(), output.get() + token * width + h * dim, dim * sizeof(float),
                          cudaMemcpyDeviceToHost));
         for (int i = 0; i < dim; ++i) {
             if (!std::isfinite(actual[i]) || std::abs(actual[i] - expected[i]) > 2e-5) {
-                std::cerr << (self ? "self" : "cross") << " L=" << keys << " token=" << token << " head=" << h
-                          << " dim=" << i << " expected " << expected[i] << ", got " << actual[i] << '\n';
+                std::cerr << (self ? "self" : "cross") << " Q=" << queries << " K=" << keys
+                          << " token=" << token << " head=" << h << " dim=" << i << " expected "
+                          << expected[i] << ", got " << actual[i] << '\n';
                 throw std::runtime_error("attention mismatch");
             }
         }
@@ -167,10 +187,17 @@ int main() {
         check(cublasCreate(&handle));
         std::unique_ptr<cublasContext, decltype(&cublasDestroy)> owner(handle, cublasDestroy);
         check(cublasSetMathMode(handle, CUBLAS_DEFAULT_MATH));
-        run(handle, 1, false);
-        run(handle, 7, false);
-        run(handle, 513, false);
-        run(handle, tokens, true);
+        if (pi3d::attention_workspace(65536, 65536) > 64 * 1024 * 1024)
+            throw std::runtime_error("attention workspace exceeds 64 MiB at maximum length");
+        run(handle, tokens, 1, false);
+        run(handle, tokens, 7, false);
+        run(handle, tokens, 513, false);
+        run(handle, tokens, tokens, true);
+        run(handle, 1, 1, true);
+        run(handle, 4101, 4101, true);
+        run(handle, 259, 4101, false);
+        run(handle, 3, 9999, false);
+        run(handle, 1, 16385, false);
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;
