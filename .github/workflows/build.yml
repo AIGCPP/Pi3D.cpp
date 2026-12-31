@@ -139,7 +139,7 @@ jobs:
       - name: Build and run CPU tests
         run: |
           cmake --build "build/$preset"
-          ctest --test-dir "build/$preset" -LE '^gpu$' --no-tests=error --parallel 4 --output-on-failure
+          ctest --preset "$preset" -L '^cpu$' --no-tests=error --parallel 4
           sccache --show-stats
 
       - name: Install and verify both variants without a GPU

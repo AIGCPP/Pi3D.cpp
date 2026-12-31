@@ -1,0 +1,13 @@
+# The C header is shared by the binaries, CMake package and release gate.
+set(_header "${CMAKE_CURRENT_LIST_DIR}/../include/pi3d/pi3d.h")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_header}")
+foreach(part IN ITEMS VERSION_MAJOR VERSION_MINOR VERSION_PATCH ABI_VERSION)
+  file(STRINGS "${_header}" line REGEX "^#define PI3D_${part}[ \t]+[0-9]+$")
+  if(NOT line MATCHES "^#define PI3D_${part}[ \t]+([0-9]+)$")
+    message(FATAL_ERROR "Expected one numeric PI3D_${part} in ${_header}")
+  endif()
+  set(PI3D_${part} "${CMAKE_MATCH_1}")
+endforeach()
+set(PI3D_VERSION "${PI3D_VERSION_MAJOR}.${PI3D_VERSION_MINOR}.${PI3D_VERSION_PATCH}")
+unset(_header)
+unset(line)
