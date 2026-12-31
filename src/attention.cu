@@ -1,8 +1,8 @@
 #include "attention.hpp"
+#include "maximum.cuh"
 #include "runtime.hpp"
 
 #include <cub/block/block_reduce.cuh>
-#include <cuda/functional>
 #include <cuda_runtime.h>
 #include <math_constants.h>
 
@@ -112,7 +112,7 @@ template <int Items> __global__ void softmax(float* scores, int keys, int pitch)
         const int j = threadIdx.x + i * threads;
         values[i] = j < keys ? row[j] : -CUDART_INF_F;
     }
-    const float maximum = Reduce(storage).Reduce(values, cuda::maximum<>{});
+    const float maximum = Reduce(storage).Reduce(values, Maximum{});
     if (threadIdx.x == 0) peak = maximum;
     __syncthreads();
 #pragma unroll
@@ -138,7 +138,7 @@ __global__ void softmax_long(float* scores, int keys, int pitch) {
     float high = -CUDART_INF_F;
     for (int j = threadIdx.x; j < keys; j += threads)
         high = fmaxf(high, row[j]);
-    const float maximum = Reduce(storage).Reduce(high, cuda::maximum<>{});
+    const float maximum = Reduce(storage).Reduce(high, Maximum{});
     if (threadIdx.x == 0) peak = maximum;
     __syncthreads();
     float subtotal = 0.0f;
