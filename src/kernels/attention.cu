@@ -101,12 +101,20 @@ __global__ void prepare(float* data, int pitch, const float* gamma, bool rotary,
     p[65] = d;
 }
 
+// Read the most recently written scores first. A panel spans only part of a
+// head, but successive heads still start a full value tile apart.
+__device__ float* score_row(float* scores, int pitch, int rows) {
+    const int head = gridDim.y - 1 - blockIdx.y;
+    const int row = gridDim.x - 1 - blockIdx.x;
+    return scores + (std::size_t(head) * rows + row) * pitch;
+}
+
 // Keep one complete row in registers across both reductions.
-template <int Items> __global__ void softmax(float* scores, int keys, int pitch) {
+template <int Items> __global__ void softmax(float* scores, int keys, int pitch, int rows) {
     using Reduce = cub::BlockReduce<float, threads>;
     __shared__ Reduce::TempStorage storage;
     __shared__ float peak, reciprocal;
-    float* row = scores + std::size_t(blockIdx.x) * pitch;
+    float* row = score_row(scores, pitch, rows);
     float values[Items];
 #pragma unroll
     for (int i = 0; i < Items; ++i) {
@@ -131,11 +139,11 @@ template <int Items> __global__ void softmax(float* scores, int keys, int pitch)
 
 // Very long rows cannot fit in registers. Reuse the score tile for the
 // unnormalized exponentials rather than allocating a second matrix.
-__global__ void softmax_long(float* scores, int keys, int pitch) {
+__global__ void softmax_long(float* scores, int keys, int pitch, int rows) {
     using Reduce = cub::BlockReduce<float, threads>;
     __shared__ Reduce::TempStorage storage;
     __shared__ float peak, reciprocal;
-    float* row = scores + std::size_t(blockIdx.x) * pitch;
+    float* row = score_row(scores, pitch, rows);
     float high = -CUDART_INF_F;
     for (int j = threadIdx.x; j < keys; j += threads)
         high = fmaxf(high, row[j]);
@@ -271,25 +279,37 @@ void attention(cublasHandle_t handle, float* query, float* key_value, int query_
     const float zero = 0.0f, one = 1.0f;
     auto product = [&](int offset, int start, int rows, int batch) {
         const long long score_stride = 1LL * rows * pitch;
-        // Column-major views: K^T Q gives [keys,rows] per head. The batch
-        // stride steps between heads, the leading dimensions between tokens.
-        check(cublasSgemmStridedBatched(handle, CUBLAS_OP_T, CUBLAS_OP_N, context_tokens, rows, dim, &scale,
-                                        key + offset, kv_pitch, dim, query + start * q_pitch + offset,
-                                        q_pitch, dim, &zero, scores, pitch, score_stride, batch),
-              "attention scores");
-        if (context_tokens <= threads)
-            softmax<1><<<rows * batch, threads, 0, stream>>>(scores, context_tokens, pitch);
-        else if (context_tokens <= 4 * threads)
-            softmax<4><<<rows * batch, threads, 0, stream>>>(scores, context_tokens, pitch);
-        else if (context_tokens <= 16 * threads)
-            softmax<16><<<rows * batch, threads, 0, stream>>>(scores, context_tokens, pitch);
-        else if (context_tokens <= 32 * threads)
-            softmax<32><<<rows * batch, threads, 0, stream>>>(scores, context_tokens, pitch);
-        else if (context_tokens <= 64 * threads)
-            softmax<64><<<rows * batch, threads, 0, stream>>>(scores, context_tokens, pitch);
-        else
-            softmax_long<<<rows * batch, threads, 0, stream>>>(scores, context_tokens, pitch);
-        check(cudaGetLastError(), "attention softmax");
+        // Normalize K^T Q in cache-sized panels without shrinking the value product.
+        // Short tiles already fit; below 10K keys, 128 rows per head underfill the GPU.
+        int panel = rows;
+        if (batch == 2 && rows > 1024) panel = context_tokens > 10240 ? 128 : 384;
+        for (int first = 0; first < rows;) {
+            // Fold a short tail into the last panel: a tiny GEMM can round differently.
+            const int count = rows - first < panel + 128 ? rows - first : panel;
+            float* part = scores + std::size_t(first) * pitch;
+            check(cublasSgemmStridedBatched(handle, CUBLAS_OP_T, CUBLAS_OP_N, context_tokens, count, dim,
+                                            &scale, key + offset, kv_pitch, dim,
+                                            query + (start + first) * q_pitch + offset, q_pitch, dim, &zero,
+                                            part, pitch, score_stride, batch),
+                  "attention scores");
+            const dim3 grid(count, batch);
+            if (context_tokens <= threads)
+                softmax<1><<<grid, threads, 0, stream>>>(part, context_tokens, pitch, rows);
+            else if (context_tokens <= 4 * threads)
+                softmax<4><<<grid, threads, 0, stream>>>(part, context_tokens, pitch, rows);
+            else if (context_tokens <= 8 * threads)
+                softmax<8><<<grid, threads, 0, stream>>>(part, context_tokens, pitch, rows);
+            else if (context_tokens <= 16 * threads)
+                softmax<16><<<grid, threads, 0, stream>>>(part, context_tokens, pitch, rows);
+            else if (context_tokens <= 32 * threads)
+                softmax<32><<<grid, threads, 0, stream>>>(part, context_tokens, pitch, rows);
+            else if (context_tokens <= 64 * threads)
+                softmax<64><<<grid, threads, 0, stream>>>(part, context_tokens, pitch, rows);
+            else
+                softmax_long<<<grid, threads, 0, stream>>>(part, context_tokens, pitch, rows);
+            check(cudaGetLastError(), "attention softmax");
+            first += count;
+        }
         if (tiled && rows >= 64) {
             // Compact scratch and short final tiles need more independent blocks.
             if (rows <= 1024)
