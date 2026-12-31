@@ -9,6 +9,7 @@
 #include <iostream>
 #include <memory>
 #include <random>
+#include <span>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -146,19 +147,30 @@ void run(cublasHandle_t handle, int queries, int keys, bool self) {
         }
     }
 
-    const auto bytes = pi3d::attention_workspace(queries, keys);
-    if (bytes > 64 * 1024 * 1024) throw std::runtime_error("attention workspace exceeds 64 MiB");
+    const auto compact = pi3d::attention_workspace(queries, keys);
+    if (compact > 64 * 1024 * 1024) throw std::runtime_error("attention workspace exceeds 64 MiB");
+    const bool expanded = self && queries > 8192;
+    const auto bytes = expanded ? 7168 * queries * sizeof(float) : compact;
     auto q = upload(input.query), kv = upload(input.kv);
     auto gq = upload(input.gamma_q), gk = upload(input.gamma_k);
     auto xyz = upload(input.xyz);
     auto output = allocate(queries * width * sizeof(float)), scratch = allocate(bytes);
-    pi3d::attention(handle, q.get(), kv.get(), queries, keys, xyz.get(), gq.get(), gk.get(), output.get(),
-                    scratch.get());
+    auto attend = [&](std::span<float> scores) {
+        pi3d::attention(handle, q.get(), kv.get(), queries, keys, xyz.get(), gq.get(), gk.get(), output.get(),
+                        scores);
+    };
+    if (expanded) {
+        bool rejected = false;
+        try {
+            attend({scratch.get(), compact / sizeof(float) - 1});
+        } catch (const std::invalid_argument&) {
+            rejected = true;
+        }
+        if (!rejected) throw std::runtime_error("attention accepted undersized workspace");
+    }
+    attend({scratch.get(), bytes / sizeof(float)});
 
-    const std::pair<int, int> probes[] = {{0, 0},       {255, 1},   {256, 3},
-                                          {aligned, 7}, {0xc4a, 4}, {queries - 1, 11}};
-    for (auto [token, h] : probes) {
-        if (token >= queries) continue;
+    auto probe = [&](int token, int h) {
         const auto expected = input.reference(token, h);
         std::array<float, dim> actual;
         check(cudaMemcpy(actual.data(), output.get() + token * width + h * dim, dim * sizeof(float),
@@ -171,6 +183,18 @@ void run(cublasHandle_t handle, int queries, int keys, bool self) {
                 throw std::runtime_error("attention mismatch");
             }
         }
+    };
+    const std::pair<int, int> probes[] = {{0, 0},       {255, 1},   {256, 3},
+                                          {aligned, 7}, {0xc4a, 4}, {queries - 1, 11}};
+    for (auto [token, h] : probes)
+        if (token < queries) probe(token, h);
+    if (expanded) {
+        // 8193 keys padded to 8224 fit 27 chunks of 128 queries per head pair.
+        constexpr int tile = 27 * 128;
+        probe(tile - 1, 1);
+        probe(tile, 0);
+        probe(2 * tile - 1, 10);
+        probe(2 * tile, 11);
     }
 }
 
@@ -195,6 +219,7 @@ int main() {
         run(handle, tokens, tokens, true);
         run(handle, 1, 1, true);
         run(handle, 4101, 4101, true);
+        run(handle, 8193, 8193, true);
         run(handle, 259, 4101, false);
         run(handle, 3, 9999, false);
         run(handle, 773, 10905, false);

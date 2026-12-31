@@ -44,17 +44,17 @@ struct Tile {
 
 // Trade parallel heads for more queries per K/V read on long sparse sequences.
 // Align the row starts without padding the keys seen by either GEMM or softmax.
-Tile layout(int queries, int keys) {
+Tile layout(int queries, int keys, std::size_t available = 0) {
     if (queries < 1 || queries > max_tokens || keys < 1 || keys > max_tokens)
         throw std::invalid_argument("attention requires 1..65536 query and context tokens");
-    constexpr int max_scores = (64 * 1024 * 1024) / sizeof(float);
+    constexpr std::size_t max_scores = (64 * 1024 * 1024) / sizeof(float);
     if (keys > 8192 && queries >= 256) {
         constexpr int batch = 2;
         const int pitch = (keys + 31) & ~31;
-        // Rounding the pair down to a power of two per original head can waste nearly
-        // half the workspace. Keep complete 128-query GEMM tiles and reread K/V less.
-        const int rows = (max_scores / batch / pitch / 128) * 128;
-        return {std::min(rows, queries), batch, pitch};
+        // Use complete 128-query tiles. More queries per pair expose parallelism in
+        // the value product without partitioning the reduction over keys.
+        const auto rows = (std::max(max_scores, available) / batch / pitch / 128) * 128;
+        return {static_cast<int>(std::min<std::size_t>(rows, queries)), batch, pitch};
     }
     const int capacity = keys <= dense_tokens ? 1024 * 1024 : max_scores / heads;
     int rows = max_tokens;
@@ -105,7 +105,7 @@ template <int Items> __global__ void softmax(float* scores, int keys, int pitch)
     using Reduce = cub::BlockReduce<float, threads>;
     __shared__ Reduce::TempStorage storage;
     __shared__ float peak, reciprocal;
-    float* row = scores + blockIdx.x * pitch;
+    float* row = scores + std::size_t(blockIdx.x) * pitch;
     float values[Items];
 #pragma unroll
     for (int i = 0; i < Items; ++i) {
@@ -134,7 +134,7 @@ __global__ void softmax_long(float* scores, int keys, int pitch) {
     using Reduce = cub::BlockReduce<float, threads>;
     __shared__ Reduce::TempStorage storage;
     __shared__ float peak, reciprocal;
-    float* row = scores + blockIdx.x * pitch;
+    float* row = scores + std::size_t(blockIdx.x) * pitch;
     float high = -CUDART_INF_F;
     for (int j = threadIdx.x; j < keys; j += threads)
         high = fmaxf(high, row[j]);
@@ -162,9 +162,12 @@ std::size_t attention_workspace(int query_tokens, int context_tokens) {
 }
 
 void attention(cublasHandle_t handle, float* query, float* key_value, int query_tokens, int context_tokens,
-               const int* xyz, const float* gamma_q, const float* gamma_k, float* out, void* scratch) {
-    const auto [tile, batch, pitch] = layout(query_tokens, context_tokens);
+               const int* xyz, const float* gamma_q, const float* gamma_k, float* out,
+               std::span<float> scratch) {
     const bool self = key_value == nullptr;
+    const auto [tile, batch, pitch] = layout(query_tokens, context_tokens, self ? scratch.size() : 0);
+    if (scratch.size() < std::size_t(tile) * batch * pitch)
+        throw std::invalid_argument("attention workspace too small");
     if (self && query_tokens != context_tokens)
         throw std::invalid_argument("self-attention requires equal query and context lengths");
     if (self && !xyz && query_tokens != dense_tokens)
@@ -174,7 +177,7 @@ void attention(cublasHandle_t handle, float* query, float* key_value, int query_
     const int kv_pitch = self ? 3 * width : 2 * width;
     float* key = self ? query + width : key_value;
     const float* value = key + width;
-    auto* scores = static_cast<float*>(scratch);
+    auto* scores = scratch.data();
     cudaStream_t stream;
     check(cublasGetStream(handle, &stream), "attention stream");
     prepare<<<query_tokens, dim3(32, heads), 0, stream>>>(query, q_pitch, gamma_q, self, xyz);
@@ -187,7 +190,7 @@ void attention(cublasHandle_t handle, float* query, float* key_value, int query_
     for (int offset = 0; offset < width; offset += batch * dim) {
         for (int start = 0; start < query_tokens; start += tile) {
             const int rows = std::min(tile, query_tokens - start);
-            const int score_stride = rows * pitch;
+            const long long score_stride = 1LL * rows * pitch;
             // Column-major views: K^T Q gives [keys,rows] per head. The batch
             // stride steps between heads, the leading dimensions between tokens.
             check(cublasSgemmStridedBatched(handle, CUBLAS_OP_T, CUBLAS_OP_N, context_tokens, rows, dim,
