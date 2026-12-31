@@ -44,8 +44,8 @@ struct Plan {
         mod = floats(6 * width);
         local_mod = floats(6 * width);
         shared = reserve(model.shared.bytes);
-        context = floats(l * feature_width);
-        projection = floats(model.pixal ? n * model.projection_width : 0);
+        context = reserve(linear_workspace(model.context_tokens, feature_width));
+        projection = reserve(model.pixal ? linear_workspace(rows, model.projection_width) : 0);
         xyz = reserve(model.stage == Stage::structure ? 0 : n * sizeof(Cell));
         texture_input = floats(model.stage == Stage::texture ? n * model.input.in : 0);
         // Keep these contiguous: once QKV has been projected, the unused MLP tail,
@@ -113,6 +113,7 @@ class Flow {
     const Plan plan;
     std::unique_ptr<Bytes, FreeDevice> memory;
     std::unique_ptr<Bytes[]> staging;
+    QuantizedRows context{}, projection{};
     // Index by layer, never by the device slot that may stream several different layers.
     std::array<std::vector<float>, blocks> unconditional;
     bool captured = false;
@@ -155,9 +156,12 @@ class Flow {
         auto temp = scores_from(plan.scratch);
         const int hidden = tokens * width;
         const auto* xyz = model.stage == Stage::structure ? nullptr : plan.xyz.get<int>(memory.get());
-        auto linear = [&](const Linear& l, const float* in, float* out, int rows = 0) {
-            convrot_linear(blas.handle, rows ? rows : tokens, l.in, l.out, in, l.w.get<std::int8_t>(weights),
-                           l.scale.get(weights), l.bias.get(weights), out, temp.data());
+        auto project = [&](const Linear& l, QuantizedRows in, float* out, bool gelu = false) {
+            convrot_linear(blas.handle, in, l.out, l.w.get<std::int8_t>(weights), l.scale.get(weights),
+                           l.bias.get(weights), out, gelu);
+        };
+        auto linear = [&](const Linear& l, const float* in, float* out, bool gelu = false) {
+            project(l, convrot_quantize(tokens, l.in, in, temp.data()), out, gelu);
         };
         check(cudaMemcpyAsync(m, fp(plan.mod), 6 * width * sizeof(float), cudaMemcpyDeviceToDevice));
         add(6 * width, m, b.modulation.get(weights));
@@ -183,12 +187,19 @@ class Flow {
                                            model.pixal ? tokens * model.projection_width : 0);
                 check(cudaMemsetAsync(zeros, 0, count * sizeof(float)));
             }
-            linear(b.kv, positive ? fp(plan.context) : zeros, kv, model.context_tokens);
+            project(b.kv,
+                    positive ? context : convrot_quantize(model.context_tokens, b.kv.in, zeros, temp.data()),
+                    kv);
+            // The negative Pixal projection still needs its zero input after attention.
+            auto scores =
+                positive ? scores_from(plan.wide).subspan(hidden + 2 * model.context_tokens * width) : temp;
             attention(blas.handle, wide, kv, tokens, model.context_tokens, nullptr, b.cross_q.get(weights),
-                      b.cross_k.get(weights), a, temp);
+                      b.cross_k.get(weights), a, scores);
             linear(b.cross_out, a, h);
             if (model.pixal) {
-                linear(b.project, positive ? fp(plan.projection) : zeros, a);
+                project(b.project,
+                        positive ? projection : convrot_quantize(tokens, b.project.in, zeros, temp.data()),
+                        a);
                 add(hidden, h, a);
             }
             // Zero context gives identical keys, so the softmax is independent of Q.
@@ -197,8 +208,7 @@ class Flow {
             add(hidden, x, h);
         }
         normalize(tokens, width, x, h, 1e-6f, m + 3 * width, m + 4 * width, true);
-        linear(b.up, h, wide);
-        gelu(tokens * expansion, wide);
+        linear(b.up, h, wide, true);
         linear(b.down, wide, h);
         add(hidden, x, h, m + 5 * width, width);
     }
@@ -212,13 +222,18 @@ class Flow {
         check(cublasSetWorkspace(blas.handle, ptr(plan.workspace), blas_workspace));
         std::cerr << (m.pixal ? "Pixal3D" : "TRELLIS.2") << ": " << plan.slots << '/' << blocks
                   << " block slots, " << (plan.bytes + mib - 1) / mib << " MiB arena\n";
-        auto load = [&](Slot slot, std::span<const float> data, std::size_t count, const char* name) {
-            if (data.size() != count) throw std::runtime_error(std::string("wrong input size: ") + name);
+        // Every layer projects the same input with its own weights. Keep only the exact
+        // INT8 rows and FP32 scales; the idle MLP buffer stages each upload in turn.
+        auto load = [&](Slot slot, std::span<const float> data, int rows, int inputs, const char* name) {
+            if (data.size() != std::size_t(rows) * inputs)
+                throw std::runtime_error(std::string("wrong input size: ") + name);
             finite(data, name);
-            check(cudaMemcpy(ptr(slot), data.data(), data.size_bytes(), cudaMemcpyHostToDevice));
+            check(cudaMemcpy(ptr(plan.wide), data.data(), data.size_bytes(), cudaMemcpyHostToDevice));
+            return convrot_quantize(rows, inputs, fp(plan.wide), ptr(slot));
         };
-        load(plan.context, features.context, m.context_tokens * feature_width, "context");
-        if (m.pixal) load(plan.projection, features.projection, tokens * m.projection_width, "projection");
+        context = load(plan.context, features.context, m.context_tokens, feature_width, "context");
+        if (m.pixal)
+            projection = load(plan.projection, features.projection, tokens, m.projection_width, "projection");
         if (!cells.empty()) {
             static_assert(sizeof(Cell) == 3 * sizeof(int));
             check(cudaMemcpy(ptr(plan.xyz), cells.data(), cells.size_bytes(), cudaMemcpyHostToDevice));

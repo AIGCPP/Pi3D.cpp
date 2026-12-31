@@ -72,11 +72,12 @@ void test_cached_row() {
 void run(cublasHandle_t handle, int k) {
     const H256 h;
     std::vector<float> rotated(rows * k), x(rows * k);
-    std::vector<std::int8_t> weights(outputs * k);
-    float bias[outputs], scales[outputs];
-    for (int n = 0; n < outputs; ++n) {
+    constexpr int fused_outputs = 8, channels = outputs + fused_outputs;
+    std::vector<std::int8_t> weights(channels * k);
+    float bias[channels], scales[channels];
+    for (int n = 0; n < channels; ++n) {
         scales[n] = (n + 1) / 4096.f;
-        bias[n] = (n - 2) * .25f;
+        bias[n] = (n < outputs ? n - 2 : n - outputs - 4) * .25f;
         for (int j = 0; j < k; ++j)
             weights[n * k + j] = n == 0 ? 127 : ((j * 41 + n * 23 + j / 53 * n) % 255) - 127;
     }
@@ -103,20 +104,29 @@ void run(cublasHandle_t handle, int k) {
 
     auto dx = device(x.size(), x.data());
     auto dw = device(weights.size(), weights.data());
-    auto ds = device(outputs, scales), db = device(outputs, bias);
+    auto ds = device(channels, scales), db = device(channels, bias);
     auto scratch = device<std::byte>(pi3d::linear_workspace(rows, k));
-    auto dy = device<float>(rows * outputs);
-    pi3d::convrot_linear(handle, rows, k, outputs, dx.get(), dw.get(), ds.get(), db.get(), dy.get(),
-                         scratch.get());
-    float actual[rows * outputs];
+    auto dy = device<float>(rows * channels);
+    const auto packed = pi3d::convrot_quantize(rows, k, dx.get(), scratch.get());
+    dx.reset();
+    pi3d::convrot_linear(handle, packed, outputs, dw.get(), ds.get(), db.get(), dy.get());
+    pi3d::convrot_linear(handle, packed, fused_outputs, dw.get() + outputs * k, ds.get() + outputs,
+                         db.get() + outputs, dy.get() + rows * outputs, true);
+    float actual[rows * channels];
     check(cudaMemcpy(actual, dy.get(), sizeof(actual), cudaMemcpyDeviceToHost));
     for (int r = 0; r < rows; ++r) {
-        for (int n = 0; n < outputs; ++n) {
+        for (int n = 0; n < channels; ++n) {
             int sum = 0;
             for (int j = 0; j < k; ++j)
                 sum += int(std::nearbyint(rotated[r * k + j] / scale[r])) * weights[n * k + j];
-            const float expected = float(sum) * (scale[r] * scales[n]) + bias[n];
-            const float got = actual[r * outputs + n];
+            float expected = float(sum) * (scale[r] * scales[n]) + bias[n];
+            int index = r * outputs + n;
+            if (n >= outputs) {
+                const double a = expected;
+                expected = float(.5 * a * (1. + std::tanh(.7978845608028654 * (a + .044715 * a * a * a))));
+                index = rows * outputs + r * fused_outputs + (n - outputs);
+            }
+            const float got = actual[index];
             if (!std::isfinite(got) || std::abs(expected - got) > 2e-6f * (1.f + std::abs(expected))) {
                 std::cerr << "K=" << k << " row=" << r << " column=" << n << " expected " << expected
                           << " got " << got << '\n';
@@ -139,7 +149,7 @@ int main() {
         cublasHandle_t h;
         check(cublasCreate(&h));
         std::unique_ptr<cublasContext, decltype(&cublasDestroy)> owner(h, cublasDestroy);
-        for (int k : {1024, 1536, 8192})
+        for (int k : {1024, 1536, 2048, 8192})
             run(h, k);
         return 0;
     } catch (const std::exception& e) {
