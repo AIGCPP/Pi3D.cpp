@@ -98,8 +98,10 @@ void bench_shape(const std::filesystem::path& vae, const std::filesystem::path& 
     for (std::size_t i = 0; i < coords.size(); i += 3)
         cells.push_back({int(coords[i]), int(coords[i + 1]), int(coords[i + 2])});
     Subdivision guide;
+    const auto start = Clock::now();
     auto field = decode_shape(weights, cells, values, 1024, false, 0, &guide);
-    std::cout << "cells=" << field.cells.size() << " peak_bytes=" << peak << '\n';
+    const double ms = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+    std::cout << "cells=" << field.cells.size() << " peak_bytes=" << peak << " decode_ms=" << ms << '\n';
 }
 } // namespace
 

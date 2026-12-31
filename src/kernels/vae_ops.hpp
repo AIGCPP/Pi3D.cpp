@@ -51,6 +51,8 @@ class VaeOps {
     void* reserve(std::size_t bytes);
     Features parameter(const std::string& name, const std::vector<std::size_t>& shape);
     const Weights& weights;
+    std::unique_ptr<std::uint16_t[]> staging;
+    std::size_t staging_capacity = 0;
     std::size_t limit, remaining;
     cublasHandle_t handle{};
 };

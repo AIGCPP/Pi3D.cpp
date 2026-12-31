@@ -19,11 +19,6 @@ __global__ void expand_bf16(int count, const std::uint16_t* src, float* dst) {
     if (i < count) dst[i] = __uint_as_float(std::uint32_t(src[i]) << 16);
 }
 
-__global__ void silu_kernel(std::size_t count, float* x) {
-    const std::size_t i = std::size_t(blockIdx.x) * threads + threadIdx.x;
-    if (i < count) x[i] /= 1.f + expf(-x[i]);
-}
-
 // Each block builds one flattened convolution patch, in the checkpoint's filter order.
 __global__ void dense_patches(const float* x, int first, int side, int in, float* patches) {
     __shared__ int neighbors[27];
@@ -63,8 +58,8 @@ __global__ void refine_kernel(int count, const int* parents, VaeOps::Refinement 
     if (i < count) map[i] = child_neighbor(parents, children, i / 27, i % 27);
 }
 
-template <bool refine>
-__global__ void sparse_patches(const float* x, const int* map, int first, int in, float* patches,
+template <bool refine, class T>
+__global__ void sparse_patches(const T* x, const int* map, int first, int in, T* patches,
                                VaeOps::Refinement children) {
     const int row = first + blockIdx.x;
     __shared__ int neighbors[27];
@@ -77,7 +72,7 @@ __global__ void sparse_patches(const float* x, const int* map, int first, int in
         const int p = blockIdx.x * 27 + k;
         const int src = refine ? neighbors[k] : map[std::size_t(row) * 27 + k];
         for (int c = threadIdx.x % 32; c < in; c += 32)
-            patches[p * in + c] = src < 0 ? 0.f : x[std::size_t(src) * in + c];
+            patches[p * in + c] = src < 0 ? T{} : x[std::size_t(src) * in + c];
     }
 }
 
@@ -133,13 +128,17 @@ VaeOps::Features VaeOps::parameter(const std::string& name, const std::vector<st
     const auto capacity =
         std::min(count, std::clamp(remaining / sizeof(std::uint16_t), std::size_t{1}, 4 * mib));
     auto packed = allocate<std::uint16_t>(capacity);
-    auto host = std::make_unique_for_overwrite<std::uint16_t[]>(capacity);
+    // Reuse host pages across layers. The synchronous upload consumes each chunk before the next read.
+    if (capacity > staging_capacity) {
+        staging = std::make_unique_for_overwrite<std::uint16_t[]>(capacity);
+        staging_capacity = capacity;
+    }
     Tensor chunk = t;
     for (std::size_t first = 0; first < count; first += capacity) {
         const int n = static_cast<int>(std::min(count - first, capacity));
         chunk.bytes = n * sizeof(std::uint16_t);
-        weights.read(chunk, host.get(), chunk.bytes);
-        check(cudaMemcpy(packed.get(), host.get(), chunk.bytes, cudaMemcpyHostToDevice));
+        weights.read(chunk, staging.get(), chunk.bytes);
+        check(cudaMemcpy(packed.get(), staging.get(), chunk.bytes, cudaMemcpyHostToDevice));
         expand_bf16<<<(n + threads - 1) / threads, threads>>>(n, packed.get(), result.get() + first);
         check(cudaGetLastError());
         chunk.offset += chunk.bytes;
@@ -180,6 +179,9 @@ VaeOps::Features VaeOps::conv(const std::string& name, const float* x, int rows,
         const int n = std::min(tile, rows - first);
         if (children.slots)
             sparse_patches<true><<<n, threads>>>(x, map, first, in, patches.get(), children);
+        else if (map && in % 4 == 0 && reinterpret_cast<std::uintptr_t>(x) % alignof(float4) == 0)
+            sparse_patches<false><<<n, threads>>>(reinterpret_cast<const float4*>(x), map, first, in / 4,
+                                                  reinterpret_cast<float4*>(patches.get()), children);
         else if (map)
             sparse_patches<false><<<n, threads>>>(x, map, first, in, patches.get(), children);
         else
@@ -236,16 +238,11 @@ void VaeOps::norm(const std::string& name, float* x, int rows, int width, float 
     if (rows <= 0 || width <= 0) throw std::runtime_error("invalid VAE normalization dimensions");
     const std::size_t channels = width;
     if (name.empty()) {
-        normalize(rows, width, x, x, eps);
+        normalize(rows, width, x, x, eps, nullptr, nullptr, false, silu);
     } else {
         auto scale = parameter(name + ".weight", {channels});
         auto shift = parameter(name + ".bias", {channels});
-        normalize(rows, width, x, x, eps, shift.get(), scale.get());
-    }
-    if (silu) {
-        const auto count = rows * channels;
-        silu_kernel<<<(count + threads - 1) / threads, threads>>>(count, x);
-        check(cudaGetLastError());
+        normalize(rows, width, x, x, eps, shift.get(), scale.get(), false, silu);
     }
 }
 } // namespace pi3d

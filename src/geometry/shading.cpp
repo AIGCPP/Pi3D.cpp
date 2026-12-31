@@ -51,26 +51,38 @@ Point normal(const Mesh& mesh, const std::vector<Point>& normals, Face f, Texel 
 
 struct Direction {
     Point d, inverse;
+    std::array<unsigned, 3> negative;
     explicit Direction(Point v = {}) : d(v) {
-        for (int k = 0; k < 3; ++k)
+        for (int k = 0; k < 3; ++k) {
             inverse[k] = d[k] == 0 ? 0 : 1 / d[k];
+            negative[k] = d[k] < 0;
+        }
     }
 };
 
 struct Node {
-    Point lo, hi;
-    Index first, count; // An internal node has count=0 and children first, first+1.
+    Point bounds[2];
+    // Leaves store a triangle range. For an internal node the upper child
+    // follows immediately, first points to the lower child and -count skips both.
+    Index first;
+    std::int32_t count;
 
-    bool intersects(Point p, const Direction& ray, float near, float far) const {
+    Index end(Index id) const {
+        return count < 0 ? static_cast<Index>(-count) : id + 1;
+    }
+
+    bool intersects(Point p, const Direction& ray, float near, float far, bool projection) const {
         for (int k = 0; k < 3; ++k) {
             const float s = ray.inverse[k];
-            if (s == 0) {
-                if (p[k] < lo[k] || p[k] > hi[k]) return false;
+            if (projection && s == 0) {
+                if (p[k] < bounds[0][k] || p[k] > bounds[1][k]) return false;
                 continue;
             }
-            const float a = (lo[k] - p[k]) * s, b = (hi[k] - p[k]) * s;
-            near = std::max(near, std::min(a, b));
-            far = std::min(far, std::max(a, b));
+            // No fixed sky ray is axis parallel; its sign selects the entry plane.
+            const auto sign = projection ? 0 : ray.negative[k];
+            const float a = (bounds[sign][k] - p[k]) * s, b = (bounds[1 - sign][k] - p[k]) * s;
+            near = std::max(near, projection ? std::min(a, b) : a);
+            far = std::min(far, projection ? std::max(a, b) : b);
         }
         return near <= far;
     }
@@ -78,7 +90,7 @@ struct Node {
     float distance2(Point p) const {
         float sum = 0;
         for (int k = 0; k < 3; ++k) {
-            const float d = p[k] - std::clamp(p[k], lo[k], hi[k]);
+            const float d = p[k] - std::clamp(p[k], bounds[0][k], bounds[1][k]);
             sum += d * d;
         }
         return sum;
@@ -140,7 +152,7 @@ struct Surface {
         nodes.reserve(2 * leaves - 1);
         nodes.emplace_back();
         build(0, 0, static_cast<Index>(triangles.size()));
-        const auto size = nodes[0].hi - nodes[0].lo;
+        const auto size = nodes[0].bounds[1] - nodes[0].bounds[0];
         diagonal = std::sqrt(dot(size, size));
     }
 
@@ -155,7 +167,7 @@ struct Surface {
             }
         }
         if (count <= leaf_size) {
-            nodes[id] = {lo, hi, first, count};
+            nodes[id] = {{lo, hi}, first, static_cast<std::int32_t>(count)};
             return;
         }
         const auto extent = hi - lo;
@@ -164,33 +176,34 @@ struct Surface {
         const auto begin = triangles.begin() + first;
         std::nth_element(begin, begin + count / 2, begin + count,
                          [&](const Triangle& a, const Triangle& b) { return center(a) < center(b); });
+        // Lay nodes out in trace order, visiting the upper half first.
+        nodes.emplace_back();
+        build(id + 1, first + count / 2, count - count / 2);
         const auto child = static_cast<Index>(nodes.size());
-        nodes[id] = {lo, hi, child, 0};
-        nodes.resize(child + 2);
+        nodes.emplace_back();
         build(child, first, count / 2);
-        build(child + 1, first + count / 2, count - count / 2);
+        // Median splits of up to UINT32_MAX triangles give at most 2^30 leaves.
+        nodes[id] = {{lo, hi}, child, -static_cast<std::int32_t>(nodes.size())};
     }
 
     // Projection searches on both sides of the low surface, keeping the
     // nearest outward-facing hit. Visibility instead stops at any forward hit.
-    bool trace(Point p, const Direction& ray, float limit, Texel* hit = nullptr) const {
-        float near = hit ? -limit : 0;
-        Index stack[32]; // Median splits and at most UINT32_MAX triangles.
-        stack[0] = 0;
-        int top = 1;
-        while (top) {
-            const auto& node = nodes[stack[--top]];
-            if (!node.intersects(p, ray, near, limit)) continue;
-            if (!node.count) {
-                stack[top++] = node.first;
-                stack[top++] = node.first + 1;
+    template <bool projection>
+    bool trace(Point p, const Direction& ray, float limit, Index id, Texel* hit = nullptr) const {
+        float near = projection ? -limit : 0;
+        const Index end = nodes[id].end(id);
+        while (id < end) {
+            const auto& node = nodes[id++];
+            if (!node.intersects(p, ray, near, limit, projection)) {
+                if (node.count < 0) id = static_cast<Index>(-node.count);
                 continue;
             }
+            if (node.count < 0) continue;
             for (Index i = node.first; i < node.first + node.count; ++i) {
                 const auto& t = triangles[i];
                 const auto h = cross(ray.d, t.v);
                 const float det = dot(t.u, h);
-                if (det == 0 || (hit && det > 0)) continue;
+                if (det == 0 || (projection && det > 0)) continue;
                 const float inv = 1 / det;
                 const auto delta = p - t.a;
                 const float b = dot(delta, h) * inv;
@@ -200,23 +213,23 @@ struct Surface {
                 if (c < 0 || b + c > 1) continue;
                 const float d = dot(t.v, q) * inv;
                 if (d <= near || d > limit) continue;
-                if (!hit) return true;
+                if (!projection) return true;
                 *hit = {t.face, b, c};
                 limit = std::abs(d);
                 near = -limit;
             }
         }
-        return hit && hit->face != none;
+        return projection && hit->face != none;
     }
 
     void closest(Index id, Point p, Texel& hit, float& best) const {
         const auto& node = nodes[id];
-        if (node.count) {
+        if (node.count > 0) {
             for (Index i = node.first; i < node.first + node.count; ++i)
                 triangles[i].closest(p, hit, best);
             return;
         }
-        Index a = node.first, b = a + 1;
+        Index a = node.first, b = id + 1;
         float left = nodes[a].distance2(p), right = nodes[b].distance2(p);
         if (left > right) {
             std::swap(a, b);
@@ -228,33 +241,75 @@ struct Surface {
 
     Texel project(Point p, Point n) const {
         Texel hit{none, 0, 0};
-        if (!trace(p, Direction(n), diagonal * .05f, &hit)) {
+        if (!trace<true>(p, Direction(n), diagonal * .05f, 0, &hit)) {
             float best = std::numeric_limits<float>::max();
             closest(0, p, hit, best);
         }
         return hit;
     }
 
-    float visibility(Point p, Point n) const {
-        // Equal-solid-angle quadrature in world space keeps visibility
-        // continuous across rotated and mirrored UV islands.
-        static const auto sky = [] {
-            std::array<Direction, 64> rays;
+    using Mask = std::uint64_t;
+    struct Sky {
+        std::array<Direction, 64> rays;
+        std::array<Mask, 3> positive{};
+
+        Sky() {
             for (std::size_t i = 0; i < rays.size(); ++i) {
                 const float z = (2 * i + 1.f) / rays.size() - 1;
                 const float r = std::sqrt(1 - z * z), phi = (i + .5f) * 2.39996323f;
                 rays[i] = Direction({r * std::cos(phi), r * std::sin(phi), z});
+                for (int k = 0; k < 3; ++k)
+                    if (rays[i].d[k] > 0) positive[k] |= Mask{1} << i;
             }
-            return rays;
-        }();
-        const auto origin = p + n * (diagonal * .0001f);
-        float visible = 0, total = 0;
-        for (const auto& ray : sky) {
-            const float weight = dot(n, ray.d);
-            if (weight <= 0) continue;
-            total += weight;
-            if (!trace(origin, ray, diagonal * .5f)) visible += weight;
         }
+    };
+
+    Mask trace_sky(Point p, const Sky& sky, Mask unblocked) const {
+        // Every ray crosses boxes containing its origin. Descend those once;
+        // elsewhere, trace only directions that point toward the box.
+        Index id = 0;
+        while (id < nodes.size() && unblocked) {
+            const auto& node = nodes[id];
+            Mask possible = unblocked;
+            bool inside = true;
+            for (int k = 0; k < 3; ++k) {
+                if (p[k] < node.bounds[0][k])
+                    possible &= sky.positive[k];
+                else if (p[k] > node.bounds[1][k])
+                    possible &= ~sky.positive[k];
+                else
+                    continue;
+                inside = false;
+            }
+            if (inside && node.count < 0) {
+                ++id;
+                continue;
+            }
+            for (; possible; possible &= possible - 1) {
+                const auto i = std::countr_zero(possible);
+                if (trace<false>(p, sky.rays[i], diagonal * .5f, id)) unblocked &= ~(Mask{1} << i);
+            }
+            id = node.end(id);
+        }
+        return unblocked;
+    }
+
+    float visibility(Point p, Point n) const {
+        // Equal-solid-angle quadrature in world space keeps visibility
+        // continuous across rotated and mirrored UV islands.
+        static const Sky sky;
+        const auto origin = p + n * (diagonal * .0001f);
+        float weights[64], visible = 0, total = 0;
+        Mask hemisphere = 0;
+        for (std::size_t i = 0; i < sky.rays.size(); ++i) {
+            weights[i] = dot(n, sky.rays[i].d);
+            if (weights[i] <= 0) continue;
+            total += weights[i];
+            hemisphere |= Mask{1} << i;
+        }
+        // Preserve quadrature order when summing the remaining weights.
+        for (Mask m = trace_sky(origin, sky, hemisphere); m; m &= m - 1)
+            visible += weights[std::countr_zero(m)];
         return visible / total;
     }
 };
