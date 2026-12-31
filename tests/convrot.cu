@@ -35,6 +35,40 @@ template <class T> auto device(std::size_t n, const T* src = nullptr) {
     return owner;
 }
 
+void test_cached_row() {
+    constexpr int width = 257, count = rows * width;
+    float x[count];
+    for (int i = 0; i < count; ++i)
+        x[i] = (i % width - 128) * .25f;
+    x[count - 1] = std::nextafter(x[width - 1], INFINITY);
+    auto dx = device(count, x);
+    auto scratch = device<int>(1);
+    if (!pi3d::uniform_row(rows, width, dx.get(), scratch.get()).empty())
+        throw std::runtime_error("uniform_row missed a one-ULP difference at the tail");
+
+    check(cudaMemcpy(dx.get() + count - 1, x + width - 1, sizeof(float), cudaMemcpyHostToDevice));
+    const auto row = pi3d::uniform_row(rows, width, dx.get(), scratch.get());
+    if (row.size() != width) throw std::runtime_error("uniform_row rejected identical rows after a mismatch");
+    for (int j = 0; j < width; ++j)
+        if (row[j] != x[j]) throw std::runtime_error("uniform_row returned the wrong bias");
+
+    const float invalid[][2] = {{0.f, -0.f}, {INFINITY, INFINITY}, {NAN, NAN}};
+    for (const auto& pair : invalid) {
+        check(cudaMemcpy(dx.get(), pair, sizeof(pair), cudaMemcpyHostToDevice));
+        if (!pi3d::uniform_row(2, 1, dx.get(), scratch.get()).empty())
+            throw std::runtime_error("uniform_row accepted mixed signed zeros or non-finite values");
+    }
+
+    for (int i = 0; i < count; ++i)
+        x[i] = float(i);
+    check(cudaMemcpy(dx.get(), x, sizeof(x), cudaMemcpyHostToDevice));
+    auto bias = device(width, row.data());
+    pi3d::add_bias(rows, width, dx.get(), bias.get());
+    check(cudaMemcpy(x, dx.get(), sizeof(x), cudaMemcpyDeviceToHost));
+    for (int i = 0; i < count; ++i)
+        if (x[i] != float(i) + row[i % width]) throw std::runtime_error("add_bias mismatch");
+}
+
 void run(cublasHandle_t handle, int k) {
     const H256 h;
     std::vector<float> rotated(rows * k), x(rows * k);
@@ -101,6 +135,7 @@ int main() {
             (status == cudaSuccess && !count))
             return 77;
         check(status);
+        test_cached_row();
         cublasHandle_t h;
         check(cublasCreate(&h));
         std::unique_ptr<cublasContext, decltype(&cublasDestroy)> owner(h, cublasDestroy);

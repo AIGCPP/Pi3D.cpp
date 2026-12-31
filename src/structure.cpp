@@ -113,6 +113,9 @@ class Flow {
     const Plan plan;
     std::unique_ptr<Bytes, FreeDevice> memory;
     std::unique_ptr<Bytes[]> staging;
+    // Index by layer, never by the device slot that may stream several different layers.
+    std::array<std::vector<float>, blocks> unconditional;
+    bool captured = false;
 
     Bytes* ptr(Slot s) { return memory.get() + s.offset; }
     float* fp(Slot s) { return reinterpret_cast<float*>(ptr(s)); }
@@ -142,7 +145,8 @@ class Flow {
         dense(blas.handle, rows, l.in, l.out, x, l.w.get(base), l.bias.get(base), y, silu);
     }
 
-    void block(const Block& b, const Bytes* weights, bool positive) {
+    void block(int index, const Bytes* weights, bool positive) {
+        const auto& b = model.layers[index];
         auto* x = fp(plan.state);
         auto* h = fp(plan.norm);
         auto* a = fp(plan.result);
@@ -164,25 +168,34 @@ class Flow {
         linear(b.self_out, a, h);
         add(hidden, x, h, m + 2 * width, width);
 
-        normalize(tokens, width, x, h, 1e-6f, b.shift.get(weights), b.gain.get(weights));
-        linear(b.q, h, wide);
-        float* kv = wide + hidden;
-        // Cross attention can have more image tokens than occupied voxels.
-        auto* zeros = kv + 2 * model.context_tokens * width;
-        if (!positive) {
-            const int count = std::max(model.context_tokens * feature_width,
-                                       model.pixal ? tokens * model.projection_width : 0);
-            check(cudaMemsetAsync(zeros, 0, count * sizeof(float)));
+        auto& row = unconditional[index];
+        if (!positive && !row.empty()) {
+            check(cudaMemcpyAsync(h, row.data(), width * sizeof(float), cudaMemcpyHostToDevice));
+            add_bias(tokens, width, x, h);
+        } else {
+            normalize(tokens, width, x, h, 1e-6f, b.shift.get(weights), b.gain.get(weights));
+            linear(b.q, h, wide);
+            float* kv = wide + hidden;
+            // Cross attention can have more image tokens than occupied voxels.
+            auto* zeros = kv + 2 * model.context_tokens * width;
+            if (!positive) {
+                const int count = std::max(model.context_tokens * feature_width,
+                                           model.pixal ? tokens * model.projection_width : 0);
+                check(cudaMemsetAsync(zeros, 0, count * sizeof(float)));
+            }
+            linear(b.kv, positive ? fp(plan.context) : zeros, kv, model.context_tokens);
+            attention(blas.handle, wide, kv, tokens, model.context_tokens, nullptr, b.cross_q.get(weights),
+                      b.cross_k.get(weights), a, temp);
+            linear(b.cross_out, a, h);
+            if (model.pixal) {
+                linear(b.project, positive ? fp(plan.projection) : zeros, a);
+                add(hidden, h, a);
+            }
+            // Zero context gives identical keys, so the softmax is independent of Q.
+            // Capture the actual projected result: a short final GEMM can round differently.
+            if (!positive && !captured) row = uniform_row(tokens, width, h, temp.data());
+            add(hidden, x, h);
         }
-        linear(b.kv, positive ? fp(plan.context) : zeros, kv, model.context_tokens);
-        attention(blas.handle, wide, kv, tokens, model.context_tokens, nullptr, b.cross_q.get(weights),
-                  b.cross_k.get(weights), a, temp);
-        linear(b.cross_out, a, h);
-        if (model.pixal) {
-            linear(b.project, positive ? fp(plan.projection) : zeros, a);
-            add(hidden, h, a);
-        }
-        add(hidden, x, h);
         normalize(tokens, width, x, h, 1e-6f, m + 3 * width, m + 4 * width, true);
         linear(b.up, h, wide);
         gelu(tokens * expansion, wide);
@@ -253,8 +266,9 @@ class Flow {
             const int slot = std::min(i, plan.slots - 1);
             auto* base = ptr(plan.layers) + slot * plan.stride;
             if (staging && slot == plan.slots - 1) upload(model.layers[i].pack, base);
-            block(model.layers[i], base, positive);
+            block(i, base, positive);
         }
+        if (!positive) captured = true;
         normalize(tokens, width, x, h, 1e-5f);
         global(model.output, tokens, h, wide);
         transpose(blas.handle, tokens, model.channels, wide, h);

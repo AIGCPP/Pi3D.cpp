@@ -80,6 +80,12 @@ __global__ void dequantize(int count, int width, float* y, const float* x_scale,
     y[i] = __fmul_rn(static_cast<float>(sum), x_scale[i / width] * w_scale[j]) + bias[j];
 }
 
+__global__ void check_rows(int count, int width, const float* x, int* different) {
+    const int i = blockIdx.x * threads + threadIdx.x;
+    if (i < count && (!isfinite(x[i]) || __float_as_int(x[i]) != __float_as_int(x[i % width])))
+        atomicExch(different, 1);
+}
+
 __global__ void bias_activation(int count, int width, float* y, const float* bias, bool silu) {
     const int i = blockIdx.x * threads + threadIdx.x;
     if (i >= count) return;
@@ -164,6 +170,24 @@ void add(int count, float* x, const float* delta, const float* gate, int width) 
     residual<<<grid(count), threads>>>(count, x, delta, gate, width);
     check(cudaGetLastError());
 }
+std::vector<float> uniform_row(int rows, int width, const float* x, void* scratch) {
+    auto* flag = static_cast<int*>(scratch);
+    check(cudaMemsetAsync(flag, 0, sizeof(int)));
+    check_rows<<<grid(rows * width), threads>>>(rows * width, width, x, flag);
+    check(cudaGetLastError());
+    int different;
+    check(cudaMemcpy(&different, flag, sizeof(int), cudaMemcpyDeviceToHost));
+    if (different) return {};
+    std::vector<float> row(width);
+    check(cudaMemcpy(row.data(), x, width * sizeof(float), cudaMemcpyDeviceToHost));
+    return row;
+}
+
+void add_bias(int rows, int width, float* x, const float* bias) {
+    bias_activation<<<grid(rows * width), threads>>>(rows * width, width, x, bias, false);
+    check(cudaGetLastError());
+}
+
 void gelu(int count, float* x) {
     gelu_kernel<<<grid(count), threads>>>(count, x);
     check(cudaGetLastError());
