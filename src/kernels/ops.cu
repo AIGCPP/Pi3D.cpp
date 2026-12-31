@@ -78,9 +78,9 @@ __device__ char4 quantize4(float4 v, float divisor) {
 }
 
 // Each warp rotates one 256-channel group. Only the quantization scale spans the whole row.
-__global__ void rotate_quantize(int width, const float4* x, char4* q, float* scales) {
-    const int i = blockIdx.x * (width / 4) + (threadIdx.x / 32) * 64 + threadIdx.x % 32;
-    float4 a = rotate_quartet(x[i]), b = rotate_quartet(x[i + 32]);
+__device__ void quantize_group(int i, float4 a, float4 b, char4* q, float* scales) {
+    a = rotate_quartet(a);
+    b = rotate_quartet(b);
     rotate_halves(a.x, b.x);
     rotate_halves(a.y, b.y);
     rotate_halves(a.z, b.z);
@@ -92,17 +92,54 @@ __global__ void rotate_quantize(int width, const float4* x, char4* q, float* sca
     q[i + 32] = quantize4(b, 16.f * scale);
 }
 
+__device__ int quartet() {
+    return (threadIdx.x / 32) * 64 + threadIdx.x % 32;
+}
+
+__global__ void rotate_quantize(int width, const float4* x, char4* q, float* scales) {
+    const int i = blockIdx.x * (width / 4) + quartet();
+    quantize_group(i, x[i], x[i + 32], q, scales);
+}
+
+__device__ float rescale(int sum, float x, float w, float bias) {
+    // Fusing the bias into the product can change the next layer's integer codes.
+    return __fmul_rn(static_cast<float>(sum), x * w) + bias;
+}
+
 __global__ void dequantize(int count, int width, float* y, const float* x_scale, const float* w_scale,
-                           const float* bias, bool gelu) {
+                           const float* bias) {
     const int i = blockIdx.x * threads + threadIdx.x;
     if (i >= count) return;
     const int j = i % width;
     // The INT32 accumulator and the FP32 output use the same four bytes per element.
-    const int sum = __float_as_int(y[i]);
-    // The reference rounds the rescaled product to FP32 before adding the bias.
-    // Fusing this add can change the next layer's integer activation codes.
-    const float a = __fmul_rn(static_cast<float>(sum), x_scale[i / width] * w_scale[j]) + bias[j];
-    y[i] = gelu ? .5f * a * (1.f + tanhf(.7978845608028654f * (a + .044715f * a * a * a))) : a;
+    y[i] = rescale(__float_as_int(y[i]), x_scale[i / width], w_scale[j], bias[j]);
+}
+
+__device__ float gelu(int sum, float x, float w, float bias) {
+    const float a = rescale(sum, x, w, bias);
+    // Preserve the former FP32 store before the first butterfly addition.
+    return __fmul_rn(.5f * a, 1.f + tanhf(.7978845608028654f * (a + .044715f * a * a * a)));
+}
+
+__global__ void gelu_quantize(int width, const int4* sums, const float* x_scale, const float4* w_scale,
+                              const float4* bias, char4* q, float* scales) {
+    const int start = blockIdx.x * (width / 4);
+    const float x = x_scale[blockIdx.x];
+    auto load = [&](int j) {
+        const auto s = sums[start + j];
+        const auto w = w_scale[j], b = bias[j];
+        return float4{gelu(s.x, x, w.x, b.x), gelu(s.y, x, w.y, b.y), gelu(s.z, x, w.z, b.z),
+                      gelu(s.w, x, w.w, b.w)};
+    };
+    const int j = quartet();
+    quantize_group(start + j, load(j), load(j + 32), q, scales);
+}
+
+void product(cublasHandle_t handle, QuantizedRows x, int outputs, const std::int8_t* weights, float* y) {
+    const int one = 1, zero = 0;
+    check(cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, outputs, x.rows, x.inputs, &one, weights, CUDA_R_8I,
+                       x.inputs, x.values, CUDA_R_8I, x.inputs, &zero, y, CUDA_R_32I, outputs,
+                       CUBLAS_COMPUTE_32I, CUBLAS_GEMM_DEFAULT));
 }
 
 __global__ void check_rows(int count, int width, const float* x, int* different) {
@@ -160,14 +197,23 @@ QuantizedRows convrot_quantize(int rows, int inputs, const float* x, void* scrat
 }
 
 void convrot_linear(cublasHandle_t handle, QuantizedRows x, int outputs, const std::int8_t* weights,
-                    const float* scales, const float* bias, float* y, bool gelu) {
-    const int one = 1, zero = 0;
-    check(cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, outputs, x.rows, x.inputs, &one, weights, CUDA_R_8I,
-                       x.inputs, x.values, CUDA_R_8I, x.inputs, &zero, y, CUDA_R_32I, outputs,
-                       CUBLAS_COMPUTE_32I, CUBLAS_GEMM_DEFAULT));
-    dequantize<<<grid(x.rows * outputs), threads>>>(x.rows * outputs, outputs, y, x.scales, scales, bias,
-                                                    gelu);
+                    const float* scales, const float* bias, float* y) {
+    product(handle, x, outputs, weights, y);
+    dequantize<<<grid(x.rows * outputs), threads>>>(x.rows * outputs, outputs, y, x.scales, scales, bias);
     check(cudaGetLastError());
+}
+
+QuantizedRows convrot_gelu(cublasHandle_t handle, QuantizedRows x, int outputs, const std::int8_t* weights,
+                           const float* scales, const float* bias, float* sums, void* scratch) {
+    product(handle, x, outputs, weights, sums);
+    auto* q = static_cast<std::int8_t*>(scratch);
+    auto* row_scales = reinterpret_cast<float*>(q + x.rows * outputs);
+    gelu_quantize<<<x.rows, outputs / 8>>>(outputs, reinterpret_cast<const int4*>(sums), x.scales,
+                                           reinterpret_cast<const float4*>(scales),
+                                           reinterpret_cast<const float4*>(bias),
+                                           static_cast<char4*>(scratch), row_scales);
+    check(cudaGetLastError());
+    return {q, row_scales, x.rows, outputs};
 }
 
 void dense(cublasHandle_t handle, int rows, int inputs, int outputs, const float* x, const float* weights,

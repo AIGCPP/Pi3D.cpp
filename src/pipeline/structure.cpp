@@ -156,12 +156,12 @@ class Flow {
         auto temp = scores_from(plan.scratch);
         const int hidden = tokens * width;
         const auto* xyz = model.stage == Stage::structure ? nullptr : plan.xyz.get<int>(memory.get());
-        auto project = [&](const Linear& l, QuantizedRows in, float* out, bool gelu = false) {
+        auto project = [&](const Linear& l, QuantizedRows in, float* out) {
             convrot_linear(blas.handle, in, l.out, l.w.get<std::int8_t>(weights), l.scale.get(weights),
-                           l.bias.get(weights), out, gelu);
+                           l.bias.get(weights), out);
         };
-        auto linear = [&](const Linear& l, const float* in, float* out, bool gelu = false) {
-            project(l, convrot_quantize(tokens, l.in, in, temp.data()), out, gelu);
+        auto linear = [&](const Linear& l, const float* in, float* out) {
+            project(l, convrot_quantize(tokens, l.in, in, temp.data()), out);
         };
         check(cudaMemcpyAsync(m, fp(plan.mod), 6 * width * sizeof(float), cudaMemcpyDeviceToDevice));
         add(6 * width, m, b.modulation.get(weights));
@@ -208,8 +208,11 @@ class Flow {
             add(hidden, x, h);
         }
         normalize(tokens, width, x, h, 1e-6f, m + 3 * width, m + 4 * width, true);
-        linear(b.up, h, wide, true);
-        linear(b.down, wide, h);
+        // Keep the input scales in the idle attention result while the expansion writes packed rows.
+        const auto in = convrot_quantize(tokens, b.up.in, h, a);
+        const auto expanded = convrot_gelu(blas.handle, in, b.up.out, b.up.w.get<std::int8_t>(weights),
+                                           b.up.scale.get(weights), b.up.bias.get(weights), wide, temp.data());
+        project(b.down, expanded, h);
         add(hidden, x, h, m + 5 * width, width);
     }
 
