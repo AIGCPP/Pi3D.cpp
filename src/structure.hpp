@@ -17,8 +17,12 @@ struct Request {
 
 void inspect(const std::filesystem::path& path);
 void run(const Request& request);
+struct Condition {
+    std::vector<float> context, projection;
+};
+std::vector<float> read_context(const Model& model, const Weights& features);
 std::vector<float> sample_structure(const Model& model, const Weights& features, int steps,
                                     std::size_t budget);
-void sample_shape(const Model& model, const Weights& features, std::span<const Cell> cells,
-                  std::span<const float> projection, std::span<float> noise, std::size_t budget);
+void sample_stage(const Model& model, const Condition& condition, std::span<const Cell> cells,
+                  std::span<float> noise, std::size_t budget, std::span<const float> shape = {});
 } // namespace pi3d

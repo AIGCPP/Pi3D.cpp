@@ -1,4 +1,4 @@
-#include "geometry.hpp"
+#include "material.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -15,6 +15,7 @@
 #include <iostream>
 #include <meshoptimizer.h>
 #include <nlohmann/json.hpp>
+#include <png.h>
 
 namespace pi3d {
 namespace {
@@ -267,7 +268,7 @@ std::vector<Point> smooth_normals(const Mesh& mesh) {
     return normals;
 }
 
-std::string description(const Mesh& mesh, std::size_t points, std::size_t indices) {
+nlohmann::json description(const Mesh& mesh, std::size_t points, std::size_t indices) {
     Point low = mesh.vertices.front(), high = low;
     for (const auto& p : mesh.vertices)
         for (int k = 0; k < 3; ++k) {
@@ -297,17 +298,11 @@ std::string description(const Mesh& mesh, std::size_t points, std::size_t indice
          {"max", high}},
         {{"bufferView", 1}, {"componentType", 5126}, {"count", count}, {"type", "VEC3"}},
         {{"bufferView", 2}, {"componentType", 5125}, {"count", 3 * mesh.faces.size()}, {"type", "SCALAR"}}};
-    auto text = gltf.dump();
-    text.append((4 - text.size() % 4) % 4, ' ');
-    return text;
+    return gltf;
 }
-} // namespace
 
-void write_glb(const std::filesystem::path& path, Mesh mesh, std::size_t target) {
+void simplify(Mesh& mesh, std::size_t target) {
     if (!target) throw std::invalid_argument("triangle target must be positive");
-    compact(mesh);
-    // The simplifier classifies boundaries by directed edges.
-    orient(mesh);
     if (mesh.faces.size() > target) {
         // Keep one indexed copy of these multi-million-triangle grids. Normals must be
         // computed after vertex relocation. Stop at 1% relative error rather than erasing thin parts.
@@ -321,13 +316,75 @@ void write_glb(const std::filesystem::path& path, Mesh mesh, std::size_t target)
         std::cerr << "export: " << mesh.faces.size() << " triangles (target " << target
                   << "), estimated relative error " << error << '\n';
     }
+}
+
+std::vector<std::uint8_t> png(const std::vector<std::uint8_t>& rgb, int side) {
+    if (side < 1 || side > 4096 || rgb.size() != std::size_t(side) * side * 3)
+        throw std::runtime_error("invalid texture dimensions");
+    png_image image{};
+    image.version = PNG_IMAGE_VERSION;
+    image.width = image.height = side;
+    image.format = PNG_FORMAT_RGB;
+    png_alloc_size_t bytes = PNG_IMAGE_PNG_SIZE_MAX(image);
+    std::vector<std::uint8_t> out(bytes);
+    if (!png_image_write_to_memory(&image, out.data(), &bytes, 0, rgb.data(), 0, nullptr))
+        throw std::runtime_error(std::string("PNG encoding failed: ") + image.message);
+    out.resize(bytes);
+    return out;
+}
+
+void save(const std::filesystem::path& path, const Mesh& mesh, std::span<const Point> normals,
+          const Atlas* atlas, const Maps* maps) {
     const auto points = mesh.vertices.size() * sizeof(Point);
     const auto indices = mesh.faces.size() * sizeof(Face);
-    const auto binary = 2 * points + indices;
-    const auto text = description(mesh, points, indices);
+    auto gltf = description(mesh, points, indices);
+    std::size_t binary = 2 * points + indices;
+    std::vector<std::span<const std::byte>> parts = {std::as_bytes(std::span(mesh.vertices)),
+                                                     std::as_bytes(normals),
+                                                     std::as_bytes(std::span(mesh.faces))};
+    std::array<std::vector<std::uint8_t>, 3> encoded;
+    if (atlas) {
+        if (atlas->uv.size() != normals.size() || atlas->tangents.size() != normals.size() ||
+            mesh.vertices.size() != normals.size())
+            throw std::runtime_error("invalid atlas attribute count");
+        auto& views = gltf["bufferViews"];
+        auto& accessors = gltf["accessors"];
+        auto& attrs = gltf["meshes"][0]["primitives"][0]["attributes"];
+        auto attribute = [&](const char* name, const char* type, auto& values) {
+            const auto bytes = std::as_bytes(std::span(values));
+            attrs[name] = accessors.size();
+            accessors.push_back({{"bufferView", views.size()},
+                                 {"componentType", 5126},
+                                 {"count", values.size()},
+                                 {"type", type}});
+            views.push_back(
+                {{"buffer", 0}, {"byteOffset", binary}, {"byteLength", bytes.size()}, {"target", 34962}});
+            parts.push_back(bytes);
+            binary += bytes.size();
+        };
+        attribute("TEXCOORD_0", "VEC2", atlas->uv);
+        attribute("TANGENT", "VEC4", atlas->tangents);
+        const std::array images{&maps->base, &maps->orm, &maps->normal};
+        for (std::size_t i = 0; i < images.size(); ++i) {
+            auto& data = encoded[i];
+            data = png(*images[i], maps->side);
+            gltf["images"][i] = {{"bufferView", views.size()}, {"mimeType", "image/png"}};
+            gltf["textures"][i] = {{"source", i}};
+            views.push_back({{"buffer", 0}, {"byteOffset", binary}, {"byteLength", data.size()}});
+            parts.push_back(std::as_bytes(std::span(data)));
+            binary += (data.size() + 3) & ~std::size_t(3);
+        }
+        auto& material = gltf["materials"][0];
+        material["pbrMetallicRoughness"] = {{"baseColorTexture", {{"index", 0}}},
+                                            {"metallicRoughnessTexture", {{"index", 1}}}};
+        material["occlusionTexture"] = {{"index", 1}};
+        material["normalTexture"] = {{"index", 2}};
+        gltf["buffers"][0]["byteLength"] = binary;
+    }
+    auto text = gltf.dump();
+    text.append((4 - text.size() % 4) % 4, ' ');
     const auto total = 28 + text.size() + binary;
-    if (total > max_bytes) throw std::runtime_error("GLB exceeds 96 MiB; reduce --faces or --resolution");
-    const auto normals = smooth_normals(mesh);
+    if (total > max_bytes) throw std::runtime_error("GLB exceeds 96 MiB; reduce --faces or texture size");
     const Index header[] = {0x46546c67, 2, Index(total), Index(text.size()), 0x4e4f534a};
     const Index chunk[] = {Index(binary), 0x004e4942};
     auto* out = std::fopen(path.c_str(), "wbx");
@@ -335,12 +392,39 @@ void write_glb(const std::filesystem::path& path, Mesh mesh, std::size_t target)
     auto write = [&](const void* data, std::size_t bytes) {
         return std::fwrite(data, 1, bytes, out) == bytes;
     };
-    const bool ok = write(header, sizeof(header)) && write(text.data(), text.size()) &&
-                    write(chunk, sizeof(chunk)) && write(mesh.vertices.data(), points) &&
-                    write(normals.data(), points) && write(mesh.faces.data(), indices);
+    bool ok = write(header, sizeof(header)) && write(text.data(), text.size()) && write(chunk, sizeof(chunk));
+    const Index zero = 0;
+    for (const auto bytes : parts)
+        ok = ok && write(bytes.data(), bytes.size()) && write(&zero, (4 - bytes.size() % 4) % 4);
     if (std::fclose(out) != 0 || !ok) {
         std::filesystem::remove(path);
         throw std::runtime_error("Failed to write " + path.string());
     }
+}
+} // namespace
+
+void write_glb(const std::filesystem::path& path, Mesh mesh, std::size_t target) {
+    compact(mesh);
+    orient(mesh);
+    simplify(mesh, target);
+    save(path, mesh, smooth_normals(mesh), nullptr, nullptr);
+}
+
+void write_textured_glb(const std::filesystem::path& output, const Atlas& atlas, const Maps& maps) {
+    save(output, atlas.mesh, atlas.normals, &atlas, &maps);
+}
+
+void write_material(const std::filesystem::path& output, Mesh mesh, std::size_t target,
+                    const MaterialField& material, int side) {
+    compact(mesh);
+    orient(mesh);
+    Mesh low = mesh;
+    simplify(low, target);
+    std::cerr << "UV: " << low.faces.size() << " triangles, " << side << " px\n";
+    const auto atlas = unwrap(low, smooth_normals(low), side);
+    low = {};
+    std::cerr << "baking base color, ORM and normals\n";
+    const auto maps = bake(atlas, material, mesh, side);
+    write_textured_glb(output, atlas, maps);
 }
 } // namespace pi3d

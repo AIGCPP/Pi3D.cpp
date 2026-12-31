@@ -1,4 +1,4 @@
-#include "geometry.hpp"
+#include "material.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -11,6 +11,7 @@
 #include <utility>
 
 #include <nlohmann/json.hpp>
+#include <png.h>
 
 namespace {
 namespace fs = std::filesystem;
@@ -67,7 +68,7 @@ struct Model {
     std::vector<Point> normals;
 };
 
-Model load(const fs::path& path) {
+Model load(const fs::path& path, const pi3d::Maps* maps = nullptr) {
     std::ifstream in(path, std::ios::binary);
     in.exceptions(std::ios::badbit | std::ios::failbit);
     auto read = [&](void* data, std::size_t size) { in.read(static_cast<char*>(data), size); };
@@ -110,6 +111,41 @@ Model load(const fs::path& path) {
         read(dst.data(), bytes);
     };
     Model out;
+    if (maps) {
+        const auto& mat = doc.at("materials").at(primitive.at("material").get<unsigned>());
+        const auto& pbr = mat.at("pbrMetallicRoughness");
+        check(pbr.value("metallicFactor", 1.f) == 1.f && pbr.value("roughnessFactor", 1.f) == 1.f,
+              "PBR factor disables packed maps");
+        const auto& uv = accessor(attrs.at("TEXCOORD_0"));
+        const auto& tangent = accessor(attrs.at("TANGENT"));
+        check(uv.at("type") == "VEC2" && tangent.at("type") == "VEC4" &&
+                  uv.at("count") == accessor(attrs.at("POSITION")).at("count") &&
+                  tangent.at("count") == uv.at("count"),
+              "Incomplete tangent or UV stream");
+        auto texture = [&](const json& slot, const auto& expected) {
+            const auto& tex = doc.at("textures").at(slot.at("index").get<unsigned>());
+            const auto& img = doc.at("images").at(tex.at("source").get<unsigned>());
+            const auto& view = doc.at("bufferViews").at(img.at("bufferView").get<unsigned>());
+            const auto offset = view.at("byteOffset").get<unsigned>();
+            std::vector<unsigned char> data(view.at("byteLength").get<unsigned>());
+            check(img.at("mimeType") == "image/png" && !img.contains("uri") && offset % 4 == 0 &&
+                      offset + data.size() <= bin[0],
+                  "Invalid embedded texture");
+            in.seekg(start + offset);
+            read(data.data(), data.size());
+            png_image png{};
+            png.version = PNG_IMAGE_VERSION;
+            check(png_image_begin_read_from_memory(&png, data.data(), data.size()), "Bad PNG header");
+            png.format = PNG_FORMAT_RGB;
+            std::vector<unsigned char> rgb(PNG_IMAGE_SIZE(png));
+            check(png_image_finish_read(&png, nullptr, rgb.data(), 0, nullptr) && rgb == expected,
+                  "Texture assigned to the wrong slot or corrupted");
+        };
+        texture(pbr.at("baseColorTexture"), maps->base);
+        texture(pbr.at("metallicRoughnessTexture"), maps->orm);
+        texture(mat.at("occlusionTexture"), maps->orm);
+        texture(mat.at("normalTexture"), maps->normal);
+    }
     const auto& positions = accessor(attrs.at("POSITION"));
     unpack(positions, out.mesh.vertices, false);
     unpack(accessor(attrs.at("NORMAL")), out.normals, false);
@@ -242,6 +278,21 @@ void simplify(const fs::path& path) {
     check(std::abs(area - 1) < 1e-5, "Simplification broke the outline or winding");
 }
 
+void textured(const fs::path& path) {
+    pi3d::Atlas atlas{sheet,
+                      std::vector<Point>(4, {0, 1, 0}),
+                      {{0, 0}, {0, 1}, {1, 1}, {1, 0}},
+                      std::vector<pi3d::Tangent>(4, {1, 0, 0, -1})};
+    const pi3d::Maps maps{2,
+                          {200, 40, 80, 20, 70, 60, 40, 15, 130, 170, 100, 200},
+                          {210, 46, 3, 230, 200, 218, 255, 41, 0, 80, 220, 250},
+                          {128, 128, 255, 135, 120, 254, 123, 140, 254, 128, 128, 255}};
+    pi3d::write_textured_glb(path, atlas, maps);
+    const auto [mesh, normals] = load(path, &maps);
+    check(sheet.vertices == mesh.vertices && sheet.faces == mesh.faces && normals == atlas.normals,
+          "Texture export changed geometry");
+}
+
 void invalid(const fs::path& path) {
     rejects(path, {});
     rejects(path, {{{0, 0, 0}, {0, .125f, 0}, {0, .25f, 0}}, {{0, 1, 2}}});
@@ -262,6 +313,7 @@ int main() try {
     non_manifold(temp.path / "fan.glb");
     simplify(temp.path / "simplified.glb");
     solid(temp.path / "solid.glb");
+    textured(temp.path / "textured.glb");
     invalid(temp.path / "bad.glb");
     return 0;
 } catch (const std::exception& e) {
