@@ -8,7 +8,8 @@
 namespace pi3d {
 struct Reconstruction {
     std::filesystem::path weights, vae, features, output;
-    std::filesystem::path stages;
+    std::filesystem::path stages, models, image, reuse;
+    int texture = 2048;
     int resolution = 1024;
     std::uint32_t seed = 42;
     std::size_t faces = default_faces;

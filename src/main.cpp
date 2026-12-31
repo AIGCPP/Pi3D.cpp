@@ -9,6 +9,12 @@
 
 namespace {
 constexpr const char* usage = R"(Usage:
+  pi3d image trellis|pixal MODELS_DIR IMAGE OUTPUT.glb
+             [--resolution 512|1024] [--texture 1024|2048|4096] [--seed 42]
+             [--faces 180000] [--vram-mib N] [--stages NEW_DIR]
+  pi3d paint trellis|pixal MODELS_DIR IMAGE STAGES_DIR OUTPUT.glb
+             [--resolution 512|1024] [--texture 1024|2048|4096] [--seed 42]
+             [--faces 180000] [--vram-mib N]
   pi3d inspect WEIGHTS
   pi3d predict WEIGHTS INPUT OUTPUT [--timestep 1000] [--vram-mib N]
   pi3d sample WEIGHTS INPUT OUTPUT [--steps 12] [--vram-mib N]
@@ -18,6 +24,13 @@ constexpr const char* usage = R"(Usage:
               [--resolution 512|1024] [--faces 180000] [--vram-mib N]
 
 Batch-one TRELLIS.2 or Pixal3D inference. Weights, features and latents use safetensors.
+image reconstructs a PNG or JPEG as a Y-up GLB with embedded base color, ORM and normal maps.
+paint reuses the shape saved by image or mesh, without writing into STAGES_DIR. Match the
+family, --resolution and --faces used for the original mesh. Texture size defaults to 2048.
+With image, --stages also saves the foreground crop and vision features locally.
+MODELS_DIR uses diffusion_models/{trellis_2,pixal3d}_int8_convrot, vae/trellis_2_{shape,texture}_vae_bf16,
+clip_vision/dino_v3_L_naf_fp32, background_removal/birefnet (opaque inputs only) and
+geometry_estimation/moge_2_vitl_normal_fp16 (Pixal3D only), all with the .safetensors suffix.
 INPUT: F32 noise [1,32,16,16,16] and context [1,L,1024]. L=1029 for TRELLIS.2;
 Pixal3D needs L=5 and F32 projection [1,4096,1024]. See tools/condition.py.
 OUTPUT: velocity [1,8,16,16,16] or sampled latent_tensor [1,32,16,16,16].
@@ -49,22 +62,39 @@ int main(int argc, char** argv) {
             pi3d::inspect(argv[2]);
             return 0;
         }
-        if (command == "mesh" || command == "export") {
-            if (argc < 6 || argc % 2) throw std::invalid_argument(usage);
+        const bool paint = command == "paint";
+        const bool native = paint || command == "image";
+        if (native || command == "mesh" || command == "export") {
+            const int first = paint ? 7 : 6;
+            if (argc < first || (argc - first) % 2) throw std::invalid_argument(usage);
             const bool saved = command == "export";
             pi3d::Reconstruction job;
-            job.vae = argv[3];
-            job.output = argv[5];
+            job.output = argv[first - 1];
             const std::string_view family = argv[2];
-            if (saved) {
-                if (family != "trellis" && family != "pixal")
-                    throw std::invalid_argument("expected trellis or pixal");
-                job.stages = argv[4];
+            if ((saved || native) && family != "trellis" && family != "pixal")
+                throw std::invalid_argument("expected trellis or pixal");
+            if (native) {
+                job.models = argv[3];
+                job.weights = job.models / "diffusion_models" /
+                              (family == "pixal" ? "pixal3d_int8_convrot.safetensors"
+                                                 : "trellis_2_int8_convrot.safetensors");
+                job.vae = job.models / "vae/trellis_2_shape_vae_bf16.safetensors";
+                job.image = argv[4];
+                if (job.image.empty()) throw std::invalid_argument("empty image path");
+                if (paint) {
+                    job.reuse = argv[5];
+                    if (job.reuse.empty()) throw std::invalid_argument("empty stages path");
+                }
             } else {
-                job.weights = argv[2];
-                job.features = argv[4];
+                job.vae = argv[3];
+                if (saved)
+                    job.stages = argv[4];
+                else {
+                    job.weights = argv[2];
+                    job.features = argv[4];
+                }
             }
-            for (int i = 6; i < argc; i += 2) {
+            for (int i = first; i < argc; i += 2) {
                 const std::string_view option = argv[i];
                 if (option == "--resolution") {
                     job.resolution = number(argv[i + 1], 512, 1024);
@@ -74,9 +104,13 @@ int main(int argc, char** argv) {
                     job.budget = std::size_t(number(argv[i + 1], 1, 1048576)) << 20;
                 else if (option == "--faces")
                     job.faces = number<std::uint32_t>(argv[i + 1], 1, UINT32_MAX);
-                else if (!saved && option == "--shape-seed")
+                else if (native && option == "--texture") {
+                    job.texture = number(argv[i + 1], 1024, 4096);
+                    if (job.texture != 1024 && job.texture != 2048 && job.texture != 4096)
+                        throw std::invalid_argument("texture must be 1024, 2048 or 4096");
+                } else if (!saved && option == (native ? "--seed" : "--shape-seed"))
                     job.seed = number<std::uint32_t>(argv[i + 1], 0, UINT32_MAX);
-                else if (!saved && option == "--stages")
+                else if (!saved && !paint && option == "--stages")
                     job.stages = argv[i + 1];
                 else
                     throw std::invalid_argument("unexpected mesh option: " + std::string(option));

@@ -30,7 +30,7 @@ struct Plan {
     }
     Slot floats(std::size_t count) { return reserve(count * sizeof(float)); }
     Slot state, norm, result, wide, mod, local_mod;
-    Slot shared, context, projection, xyz, scratch, layers;
+    Slot shared, context, projection, xyz, texture_input, scratch, layers;
     std::size_t stride;
     int slots;
 
@@ -48,6 +48,7 @@ struct Plan {
         context = floats(l * feature_width);
         projection = floats(model.pixal ? n * model.projection_width : 0);
         xyz = reserve(model.stage == Stage::structure ? 0 : n * sizeof(Cell));
+        texture_input = floats(model.stage == Stage::texture ? n * model.input.in : 0);
         scratch = reserve(std::max(
             {attention_workspace(rows, rows), attention_workspace(rows, model.context_tokens),
              linear_workspace(rows, expansion), linear_workspace(model.context_tokens, feature_width)}));
@@ -181,31 +182,32 @@ class Flow {
     }
 
   public:
-    Flow(const Model& m, const Weights& features, std::size_t budget, std::span<const Cell> cells = {},
-         std::span<const float> projected = {})
+    Flow(const Model& m, const Condition& features, std::size_t budget, std::span<const Cell> cells = {},
+         std::span<const float> shape = {})
         : model(m), tokens(m.stage == Stage::structure ? structure_tokens : static_cast<int>(cells.size())),
           plan(m, tokens, available(budget)), memory(allocate(plan.bytes)),
           staging(std::make_unique_for_overwrite<Bytes[]>(std::max(m.shared.bytes, plan.stride))) {
         std::cerr << (m.pixal ? "Pixal3D" : "TRELLIS.2") << ": " << plan.slots << '/' << blocks
                   << " block slots, " << (plan.bytes + mib - 1) / mib << " MiB arena\n";
-        auto load = [&](const char* name, Slot slot, std::size_t n) {
-            std::span<float> data(reinterpret_cast<float*>(staging.get()), n * feature_width);
-            input(features, name, {1, n, feature_width}, data);
+        auto load = [&](Slot slot, std::span<const float> data, std::size_t count, const char* name) {
+            if (data.size() != count) throw std::runtime_error(std::string("wrong input size: ") + name);
+            finite(data, name);
             check(cudaMemcpy(ptr(slot), data.data(), data.size_bytes(), cudaMemcpyHostToDevice));
         };
-        load("context", plan.context, m.context_tokens);
-        if (m.stage == Stage::structure) {
-            if (m.pixal) load("projection", plan.projection, tokens);
-        } else {
+        load(plan.context, features.context, m.context_tokens * feature_width, "context");
+        if (m.pixal) load(plan.projection, features.projection, tokens * m.projection_width, "projection");
+        if (!cells.empty()) {
             static_assert(sizeof(Cell) == 3 * sizeof(int));
             check(cudaMemcpy(ptr(plan.xyz), cells.data(), cells.size_bytes(), cudaMemcpyHostToDevice));
-            if (m.pixal) {
-                if (projected.size() != cells.size() * m.projection_width)
-                    throw std::runtime_error("wrong shape projection size");
-                finite(projected, "shape projection");
-                check(cudaMemcpy(ptr(plan.projection), projected.data(), projected.size_bytes(),
-                                 cudaMemcpyHostToDevice));
-            }
+        }
+        if (m.stage == Stage::texture) {
+            // Channel-major: retain the normalized shape half unchanged across all texture steps.
+            const int n = tokens * m.channels;
+            if (shape.size() != std::size_t(n))
+                throw std::runtime_error("texture input requires a matching shape");
+            finite(shape, "shape");
+            check(cudaMemcpy(fp(plan.texture_input) + n, shape.data(), shape.size_bytes(),
+                             cudaMemcpyHostToDevice));
         }
         upload(m.shared, ptr(plan.shared));
         // Below the resident budget, the final slot streams the remaining blocks in order.
@@ -229,9 +231,10 @@ class Flow {
         global(model.time_in, 1, wide, h, true);
         global(model.time_out, 1, h, wide, true);
         global(model.modulate, 1, wide, fp(plan.mod));
-        check(
-            cudaMemcpy(wide, noise.data(), tokens * model.channels * sizeof(float), cudaMemcpyHostToDevice));
-        transpose(blas.handle, model.channels, tokens, wide, h);
+        auto* packed = model.stage == Stage::texture ? fp(plan.texture_input) : wide;
+        check(cudaMemcpy(packed, noise.data(), tokens * model.channels * sizeof(float),
+                         cudaMemcpyHostToDevice));
+        transpose(blas.handle, model.input.in, tokens, packed, h);
         global(model.input, tokens, h, x);
         for (int i = 0; i < blocks; ++i) {
             const int slot = std::min(i, plan.slots - 1);
@@ -265,7 +268,8 @@ void sample(Flow& flow, std::span<float> x, int steps, Stage stage) {
     const float shift = structure ? 5.f : 3.f;
     const float rescale = structure ? .7f : .5f;
     const auto shifted = [shift](float t) { return shift * t / (1.f + (shift - 1.f) * t); };
-    std::vector<float> pos(padded), neg(latent), guided(padded);
+    const bool cfg = stage != Stage::texture;
+    std::vector<float> pos(padded), neg(cfg ? latent : 0), guided(cfg ? padded : 0);
     // The normal scheduler interpolates timesteps, not sigmas. Work in the
     // original 0..1000 units and anchor both endpoints like torch.linspace.
     const float end = 1000.f * shifted(.001f);
@@ -284,7 +288,7 @@ void sample(Flow& flow, std::span<float> x, int steps, Stage stage) {
         for (int j = 0; j < latent; ++j)
             pos[j] = x[j] - s * pos[j];
         std::copy(x.begin() + latent, x.end(), pos.begin() + latent);
-        if (s > shifted(1.f - (structure ? .667f : .769f))) {
+        if (cfg && s > shifted(1.f - (structure ? .667f : .769f))) {
             flow.predict(x, s * 1000, false, neg);
             for (int j = 0; j < latent; ++j) {
                 const float u = x[j] - s * neg[j];
@@ -300,7 +304,10 @@ void sample(Flow& flow, std::span<float> x, int steps, Stage stage) {
             const float denoised = x[j] - (x[j] - pos[j]);
             x[j] += ((x[j] - denoised) / s) * (next - s);
         }
-        const auto label = structure ? "structure" : stage == Stage::shape512 ? "shape 512" : "shape 1024";
+        const auto label = structure                  ? "structure"
+                           : stage == Stage::shape512 ? "shape 512"
+                           : stage == Stage::texture  ? "texture"
+                                                      : "shape 1024";
         std::cerr << label << ' ' << i + 1 << '/' << steps << '\n';
     }
     finite(x, "sample");
@@ -317,25 +324,44 @@ void inspect(const std::filesystem::path& path) {
               << '\n';
 }
 
+std::vector<float> read_context(const Model& model, const Weights& features) {
+    const auto n = std::size_t(model.context_tokens);
+    std::vector<float> context(n * feature_width);
+    input(features, "context", {1, n, feature_width}, context);
+    return context;
+}
+
+static Condition structure_condition(const Model& model, const Weights& features) {
+    Condition condition{read_context(model, features), {}};
+    if (model.pixal) {
+        condition.projection.resize(structure_tokens * feature_width);
+        input(features, "projection", {1, structure_tokens, feature_width}, condition.projection);
+    } else if (features.contains("projection")) {
+        throw std::runtime_error("TRELLIS.2 does not use Pixal3D projection");
+    }
+    return condition;
+}
+
 std::vector<float> sample_structure(const Model& model, const Weights& features, int steps,
                                     std::size_t budget) {
-    if (!model.pixal && features.contains("projection"))
-        throw std::runtime_error("TRELLIS.2 does not use Pixal3D projection");
     std::vector<float> noise(structure_size);
     input(features, "noise", {1, 32, 16, 16, 16}, noise);
     if (steps) {
-        Flow flow(model, features, budget);
+        Flow flow(model, structure_condition(model, features), budget);
         sample(flow, noise, steps, Stage::structure);
     }
     return noise;
 }
 
-void sample_shape(const Model& model, const Weights& features, std::span<const Cell> cells,
-                  std::span<const float> projection, std::span<float> noise, std::size_t budget) {
-    if (model.stage == Stage::structure || cells.empty() || cells.size() > 65536 ||
-        noise.size() != cells.size() * 32)
-        throw std::runtime_error("shape requires 1..65536 occupied cells and 32 noise channels");
-    Flow flow(model, features, budget, cells, projection);
+void sample_stage(const Model& model, const Condition& condition, std::span<const Cell> cells,
+                  std::span<float> noise, std::size_t budget, std::span<const float> shape) {
+    if (model.stage == Stage::structure) {
+        if (!cells.empty() || noise.size() != structure_size)
+            throw std::runtime_error("expected a 32x16x16x16 structure input");
+    } else if (cells.empty() || cells.size() > 65536 || noise.size() != cells.size() * 32) {
+        throw std::runtime_error("sparse flow requires 1..65536 occupied cells and 32 noise channels");
+    }
+    Flow flow(model, condition, budget, cells, shape);
     sample(flow, noise, model.stage == Stage::shape512 ? 20 : 12, model.stage);
 }
 
@@ -348,7 +374,7 @@ void run(const Request& request) {
     if (request.steps) {
         write_f32(request.output, "latent_tensor", {1, 32, 16, 16, 16}, noise);
     } else {
-        Flow flow(model, features, request.budget);
+        Flow flow(model, structure_condition(model, features), request.budget);
         std::vector<float> result(structure_tokens * 8);
         flow.predict(noise, request.timestep, true, result);
         write_f32(request.output, "velocity", {1, 8, 16, 16, 16}, result);

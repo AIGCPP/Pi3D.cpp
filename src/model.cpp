@@ -45,15 +45,16 @@ Model::Model(const Weights& file, Stage stage) : file(file), stage(stage) {
     const bool structure = stage == Stage::structure;
     const std::string prefix = structure                  ? "model.structure_model."
                                : stage == Stage::shape512 ? "model.img2shape_512."
+                               : stage == Stage::texture  ? "model.shape2txt."
                                                           : "model.img2shape.";
     pixal = file.contains("model.structure_model.blocks.0.cross_attn.proj_linear.weight");
     if (pixal != file.contains(prefix + "blocks.0.cross_attn.proj_linear.weight"))
         throw std::runtime_error("inconsistent projection heads: " + prefix);
     channels = structure ? 8 : 32;
     projection_width = structure ? feature_width : 2 * feature_width;
-    context_tokens = pixal ? 5 : (stage == Stage::shape1024 ? 4101 : 1029);
+    context_tokens = pixal ? 5 : (stage == Stage::shape1024 || stage == Stage::texture ? 4101 : 1029);
     Layout global(file, shared, prefix);
-    input = global.matrix("input_layer", channels, width, false);
+    input = global.matrix("input_layer", stage == Stage::texture ? 2 * channels : channels, width, false);
     output = global.matrix("out_layer", width, channels, false);
     time_in = global.matrix("t_embedder.mlp.0", 256, width, false);
     time_out = global.matrix("t_embedder.mlp.2", width, width, false);

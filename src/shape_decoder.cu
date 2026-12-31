@@ -6,6 +6,7 @@
 #include <cub/device/device_scan.cuh>
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <climits>
 #include <cmath>
 #include <stdexcept>
@@ -25,29 +26,49 @@ template <class T> VaeOps::Buffer<T> upload(VaeOps& ops, std::span<const T> data
     return buffer;
 }
 
-VaeOps::Features from_latent(VaeOps& ops, std::span<const float> samples, int rows) {
-    // Shape SLAT statistics, in sampler channel order (not the texture SLAT space).
-    constexpr float mean[32] = {
-        .781296f,  .018091f,   -.495192f, -.558457f,  1.060530f, .093252f,   1.518149f,  -.933218f,
-        -.732996f, 2.604095f,  -.118341f, -2.143904f, .495076f,  -2.179512f, -2.130751f, -.996944f,
-        .261421f,  -2.217463f, 1.260067f, -.150213f,  3.790713f, 1.481266f,  -1.046058f, -1.523667f,
-        -.059621f, 2.220780f,  1.621212f, .877230f,   .567247f,  -3.175944f, -3.186688f, 1.578665f};
-    constexpr float scale[32] = {5.972266f, 4.706852f, 5.445010f, 5.209927f, 5.320220f, 4.547237f, 5.020802f,
-                                 5.444004f, 5.226681f, 5.683095f, 4.831436f, 5.286469f, 5.652043f, 5.367606f,
-                                 5.525084f, 4.730578f, 4.805265f, 5.124013f, 5.530808f, 5.619001f, 5.103930f,
-                                 5.417670f, 5.269677f, 5.547194f, 5.634698f, 5.235274f, 6.110351f, 5.511298f,
-                                 6.237273f, 4.879207f, 5.347008f, 5.405691f};
+struct LatentSpace {
+    const char* prefix;
+    int outputs;
+    float mean[32], scale[32]; // sampler channel order
+};
+
+constexpr LatentSpace shape_slat{
+    "shape_dec",
+    7,
+    {.781296f,  .018091f,   -.495192f, -.558457f,  1.060530f, .093252f,   1.518149f,  -.933218f,
+     -.732996f, 2.604095f,  -.118341f, -2.143904f, .495076f,  -2.179512f, -2.130751f, -.996944f,
+     .261421f,  -2.217463f, 1.260067f, -.150213f,  3.790713f, 1.481266f,  -1.046058f, -1.523667f,
+     -.059621f, 2.220780f,  1.621212f, .877230f,   .567247f,  -3.175944f, -3.186688f, 1.578665f},
+    {5.972266f, 4.706852f, 5.445010f, 5.209927f, 5.320220f, 4.547237f, 5.020802f, 5.444004f,
+     5.226681f, 5.683095f, 4.831436f, 5.286469f, 5.652043f, 5.367606f, 5.525084f, 4.730578f,
+     4.805265f, 5.124013f, 5.530808f, 5.619001f, 5.103930f, 5.417670f, 5.269677f, 5.547194f,
+     5.634698f, 5.235274f, 6.110351f, 5.511298f, 6.237273f, 4.879207f, 5.347008f, 5.405691f}};
+
+constexpr LatentSpace texture_slat{
+    "txt_dec",
+    6,
+    {3.501659f,  2.212398f, 2.226094f, .251093f,  -.026248f, -.687364f, .439898f,   -.928075f,
+     .029398f,   -.339596f, -.869527f, 1.038479f, -.972385f, .126042f,  -1.129303f, .455149f,
+     -1.209521f, 2.069067f, .544735f,  2.569128f, -.323407f, 2.293000f, -1.925608f, -1.217717f,
+     1.213905f,  .971588f,  -.023631f, .106750f,  2.021786f, .250524f,  -.662387f,  -.768862f},
+    {2.665652f, 2.743913f, 2.765121f, 2.595319f, 3.037293f, 2.291316f, 2.144656f, 2.911822f,
+     2.969419f, 2.501689f, 2.154811f, 3.163343f, 2.621215f, 2.381943f, 3.186697f, 3.021588f,
+     2.295916f, 3.234985f, 3.233086f, 2.260140f, 2.874801f, 2.810596f, 3.292720f, 2.674999f,
+     2.680878f, 2.372054f, 2.451546f, 2.353556f, 2.995195f, 2.379849f, 2.786195f, 2.775190f}};
+
+VaeOps::Features from_latent(VaeOps& ops, std::span<const float> samples, int rows,
+                             const LatentSpace& space) {
     std::vector<float> features;
     features.reserve(samples.size());
     for (int i = 0; i < rows; ++i) {
         for (int c = 0; c < 32; ++c) {
-            const float value = samples[c * rows + i] * scale[c] + mean[c];
-            if (!std::isfinite(value)) throw std::invalid_argument("non-finite shape latent");
+            const float value = samples[c * rows + i] * space.scale[c] + space.mean[c];
+            if (!std::isfinite(value)) throw std::invalid_argument("non-finite sparse latent");
             features.push_back(value);
         }
     }
     auto x = upload<float>(ops, features);
-    return ops.linear("shape_dec.from_latent", x.get(), rows, 32, 1024);
+    return ops.linear(std::string(space.prefix) + ".from_latent", x.get(), rows, 32, 1024);
 }
 
 // Hash only the small initial support. All finer neighborhoods descend from these links.
@@ -57,8 +78,8 @@ VaeOps::Buffer<int> initial_map(VaeOps& ops, std::span<const Cell> cells, int si
     for (int i = 0; i < int(cells.size()); ++i) {
         const Cell p = cells[i];
         if (p.x < 0 || p.x >= side || p.y < 0 || p.y >= side || p.z < 0 || p.z >= side)
-            throw std::invalid_argument("shape latent coordinate outside grid");
-        if (!index.emplace(p, i).second) throw std::invalid_argument("duplicate shape latent coordinate");
+            throw std::invalid_argument("sparse latent coordinate outside grid");
+        if (!index.emplace(p, i).second) throw std::invalid_argument("duplicate sparse latent coordinate");
     }
     std::vector<int> map;
     map.reserve(cells.size() * 27);
@@ -86,18 +107,34 @@ void convnext(VaeOps& ops, const Grid& g, const std::string& name, int width) {
     add(g.rows * width, g.x.get(), h.get());
 }
 
-__global__ void mark_children(int n, const float* logits, int* offsets) {
+__global__ void mark_children(int n, const float* logits, const std::uint8_t* guide, int* offsets) {
     const int i = blockIdx.x * threads + threadIdx.x;
     if (i >= n) return;
+    if (guide) {
+        offsets[i] = (guide[i / 8] >> (i & 7)) & 1;
+        return;
+    }
     const float s = logits[i];
     offsets[i] = s > 0.f;
     if (!isfinite(s)) atomicExch(offsets + n + 1, 1);
 }
 
+// Record the actual compacted slots, not a second thresholding of the shape predictions.
+__global__ void pack_masks(int rows, const int* offsets, std::uint8_t* masks) {
+    const int row = blockIdx.x * threads + threadIdx.x;
+    if (row >= rows) return;
+    int mask = 0;
+    for (int bit = 0; bit < 8; ++bit) {
+        const int i = row * 8 + bit;
+        mask |= (offsets[i + 1] - offsets[i]) << bit;
+    }
+    masks[row] = static_cast<std::uint8_t>(mask);
+}
+
 // Each slot (parent * 8 + child code) owns the half-open interval [offset[i], offset[i+1]).
-int compact(VaeOps& ops, int n, const float* logits, int* offsets) {
+int compact(VaeOps& ops, int n, const float* logits, const std::uint8_t* guide, int* offsets) {
     check(cudaMemset(offsets + n, 0, 2 * sizeof(int))); // count sentinel and non-finite flag
-    mark_children<<<blocks(n), threads>>>(n, logits, offsets);
+    mark_children<<<blocks(n), threads>>>(n, logits, guide, offsets);
     check(cudaGetLastError());
     std::size_t bytes = 0;
     check(cub::DeviceScan::ExclusiveSum(nullptr, bytes, offsets, offsets, n + 1));
@@ -106,6 +143,7 @@ int compact(VaeOps& ops, int n, const float* logits, int* offsets) {
     int result[2];
     check(cudaMemcpy(result, offsets + n, sizeof(result), cudaMemcpyDeviceToHost));
     if (result[1]) throw std::runtime_error("non-finite shape subdivision");
+    if (!result[0] && guide) throw std::invalid_argument("texture guide produced no cells");
     if (!result[0]) throw std::runtime_error("shape subdivision produced no cells");
     return result[0];
 }
@@ -144,12 +182,29 @@ __global__ void add_skip(int count, float* out, const float* skip) {
     if (i < count) out[i] += skip[i / 4];
 }
 
-void upsample(VaeOps& ops, Grid& g, const std::string& name, int width, bool stop) {
+using Masks = Subdivision::value_type;
+
+void upsample(VaeOps& ops, Grid& g, const std::string& name, int width, bool stop, Masks* capture,
+              const Masks* guide) {
     const int rows = g.rows, out = width / 2;
-    auto logits = ops.linear(name + ".to_subdiv", g.x.get(), rows, width, 8);
+    VaeOps::Features logits;
+    VaeOps::Buffer<std::uint8_t> masks;
+    if (guide)
+        masks = upload<std::uint8_t>(ops, *guide);
+    else
+        logits = ops.linear(name + ".to_subdiv", g.x.get(), rows, width, 8);
     auto offsets = ops.allocate<int>(rows * 8 + 2);
-    const int next = compact(ops, rows * 8, logits.get(), offsets.get());
+    const int next = compact(ops, rows * 8, logits.get(), masks.get(), offsets.get());
+    if (capture) {
+        // The scan consumed the logits. Reuse their storage to transfer just one byte per parent.
+        auto* bits = reinterpret_cast<std::uint8_t*>(logits.get());
+        pack_masks<<<blocks(rows), threads>>>(rows, offsets.get(), bits);
+        check(cudaGetLastError());
+        capture->resize(rows);
+        check(cudaMemcpy(capture->data(), bits, rows, cudaMemcpyDeviceToHost));
+    }
     logits.reset();
+    masks.reset();
     auto cells = ops.allocate<Cell>(next);
     VaeOps::Buffer<int> slots;
     if (!stop) slots = ops.allocate<int>(next);
@@ -185,41 +240,68 @@ void upsample(VaeOps& ops, Grid& g, const std::string& name, int width, bool sto
     add_skip<<<blocks(next * out), threads>>>(next * out, g.x.get(), skip.get());
     check(cudaGetLastError());
 }
-} // namespace
 
-Field decode_shape(const Weights& vae, std::span<const Cell> cells, std::span<const float> samples,
-                   int resolution, bool coordinates_only, std::size_t budget) {
+std::vector<Cell> decode_sparse(const Weights& vae, std::span<const Cell> cells,
+                                std::span<const float> samples, int resolution, std::size_t budget,
+                                std::vector<float>* values, Subdivision* capture, const Subdivision* guide) {
     constexpr int depth[] = {4, 16, 8, 4};
     if (resolution <= 0 || resolution % 16 || cells.empty() || cells.size() > (INT_MAX - threads) / 4096 ||
         samples.size() != cells.size() * 32)
-        throw std::invalid_argument("invalid shape latent grid or sample dimensions");
+        throw std::invalid_argument("invalid sparse latent grid or sample dimensions");
+    const auto& space = guide ? texture_slat : shape_slat;
+    const std::string prefix = space.prefix;
     VaeOps ops(vae, budget);
     const int rows = int(cells.size());
     Grid g{rows, upload(ops, cells), initial_map(ops, cells, resolution / 16),
-           from_latent(ops, samples, rows)};
+           from_latent(ops, samples, rows, space)};
     int width = 1024;
     for (int stage = 0; stage < 4; ++stage) {
+        // Each scanned child count is the next stage's required parent count.
+        if (guide && (*guide)[stage].size() != std::size_t(g.rows))
+            throw std::invalid_argument("texture guide parent count mismatch at stage " +
+                                        std::to_string(stage));
         // The MLP and packed C2S convolution both expand to four times the stage width.
-        if (g.rows > (INT_MAX - threads) / (4 * width)) throw std::runtime_error("shape grid too large");
-        const auto root = "shape_dec.blocks." + std::to_string(stage) + ".";
+        if (g.rows > (INT_MAX - threads) / (4 * width)) throw std::runtime_error("sparse grid too large");
+        const auto root = prefix + ".blocks." + std::to_string(stage) + ".";
         for (int j = 0; j < depth[stage]; ++j)
             convnext(ops, g, root + std::to_string(j), width);
-        upsample(ops, g, root + std::to_string(depth[stage]), width, coordinates_only && stage == 3);
+        upsample(ops, g, root + std::to_string(depth[stage]), width, !values && stage == 3,
+                 capture ? &(*capture)[stage] : nullptr, guide ? &(*guide)[stage] : nullptr);
         width /= 2;
     }
     g.map.reset();
-    Field result;
-    result.cells.resize(g.rows);
-    check(cudaMemcpy(result.cells.data(), g.cells.get(), g.rows * sizeof(Cell), cudaMemcpyDeviceToHost));
-    if (coordinates_only) return result;
+    std::vector<Cell> result(g.rows);
+    check(cudaMemcpy(result.data(), g.cells.get(), g.rows * sizeof(Cell), cudaMemcpyDeviceToHost));
+    if (!values) return result;
     g.cells.reset();
     ops.norm("", g.x.get(), g.rows, width, 1e-5f);
-    auto logits = ops.linear("shape_dec.output_layer", g.x.get(), g.rows, width, 7);
-    result.logits.resize(g.rows * 7);
-    check(cudaMemcpy(result.logits.data(), logits.get(), result.logits.size() * sizeof(float),
-                     cudaMemcpyDeviceToHost));
-    for (float value : result.logits)
-        if (!std::isfinite(value)) throw std::runtime_error("non-finite decoded shape");
+    auto logits = ops.linear(prefix + ".output_layer", g.x.get(), g.rows, width, space.outputs);
+    values->resize(g.rows * space.outputs);
+    check(cudaMemcpy(values->data(), logits.get(), values->size() * sizeof(float), cudaMemcpyDeviceToHost));
+    for (float& value : *values) {
+        if (!std::isfinite(value)) throw std::runtime_error("non-finite decoded " + prefix);
+        if (guide) value = std::clamp(value * .5f + .5f, 0.f, 1.f);
+    }
+    return result;
+}
+} // namespace
+
+Field decode_shape(const Weights& vae, std::span<const Cell> cells, std::span<const float> samples,
+                   int resolution, bool coordinates_only, std::size_t budget, Subdivision* guide) {
+    Field result;
+    result.cells = decode_sparse(vae, cells, samples, resolution, budget,
+                                 coordinates_only ? nullptr : &result.logits, guide, nullptr);
+    return result;
+}
+
+MaterialField decode_texture(const Weights& vae, std::span<const Cell> cells, std::span<const float> samples,
+                             const Subdivision& guide, int resolution, bool pixal, std::size_t budget) {
+    MaterialField result;
+    result.resolution = resolution;
+    result.cells = decode_sparse(vae, cells, samples, resolution, budget, &result.values, nullptr, &guide);
+    if (!pixal)
+        for (auto& p : result.cells)
+            p = {p.x, p.z, resolution - 1 - p.y};
     return result;
 }
 } // namespace pi3d

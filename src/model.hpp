@@ -7,7 +7,7 @@
 #include <vector>
 
 namespace pi3d {
-enum class Stage { structure, shape512, shape1024 };
+enum class Stage { structure, shape512, shape1024, texture };
 constexpr int structure_tokens = 16 * 16 * 16, width = 1536, expansion = 8192;
 constexpr int feature_width = 1024, blocks = 30;
 
