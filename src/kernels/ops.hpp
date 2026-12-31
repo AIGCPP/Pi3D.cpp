@@ -19,7 +19,11 @@ struct QuantizedRows {
 std::size_t linear_workspace(int rows, int inputs);
 QuantizedRows convrot_quantize(int rows, int inputs, const float* x, void* scratch);
 void convrot_linear(cublasHandle_t handle, QuantizedRows x, int outputs, const std::int8_t* weights,
-                    const float* scales, const float* bias, float* y, bool gelu = false);
+                    const float* scales, const float* bias, float* y);
+// As with convrot_quantize, one warp per 256 channels, at most 8192 channels per row.
+// The packed expansion must not alias x.scales, which all blocks still read.
+QuantizedRows convrot_gelu(cublasHandle_t handle, QuantizedRows x, int outputs, const std::int8_t* weights,
+                           const float* scales, const float* bias, float* sums, void* scratch);
 void dense(cublasHandle_t handle, int rows, int inputs, int outputs, const float* x, const float* weights,
            const float* bias, float* y, bool silu = false);
 void transpose(cublasHandle_t handle, int rows, int cols, const float* x, float* out);

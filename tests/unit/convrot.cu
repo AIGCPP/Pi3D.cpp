@@ -72,12 +72,11 @@ void test_cached_row() {
 void run(cublasHandle_t handle, int k) {
     const H256 h;
     std::vector<float> rotated(rows * k), x(rows * k);
-    constexpr int fused_outputs = 8, channels = outputs + fused_outputs;
-    std::vector<std::int8_t> weights(channels * k);
-    float bias[channels], scales[channels];
-    for (int n = 0; n < channels; ++n) {
+    std::vector<std::int8_t> weights(outputs * k);
+    float bias[outputs], scales[outputs];
+    for (int n = 0; n < outputs; ++n) {
         scales[n] = (n + 1) / 4096.f;
-        bias[n] = (n < outputs ? n - 2 : n - outputs - 4) * .25f;
+        bias[n] = (n - 2) * .25f;
         for (int j = 0; j < k; ++j)
             weights[n * k + j] = n == 0 ? 127 : ((j * 41 + n * 23 + j / 53 * n) % 255) - 127;
     }
@@ -104,29 +103,21 @@ void run(cublasHandle_t handle, int k) {
 
     auto dx = device(x.size(), x.data());
     auto dw = device(weights.size(), weights.data());
-    auto ds = device(channels, scales), db = device(channels, bias);
+    auto ds = device(outputs, scales), db = device(outputs, bias);
     auto scratch = device<std::byte>(pi3d::linear_workspace(rows, k));
-    auto dy = device<float>(rows * channels);
+    auto dy = device<float>(rows * outputs);
     const auto packed = pi3d::convrot_quantize(rows, k, dx.get(), scratch.get());
     dx.reset();
     pi3d::convrot_linear(handle, packed, outputs, dw.get(), ds.get(), db.get(), dy.get());
-    pi3d::convrot_linear(handle, packed, fused_outputs, dw.get() + outputs * k, ds.get() + outputs,
-                         db.get() + outputs, dy.get() + rows * outputs, true);
-    float actual[rows * channels];
+    float actual[rows * outputs];
     check(cudaMemcpy(actual, dy.get(), sizeof(actual), cudaMemcpyDeviceToHost));
     for (int r = 0; r < rows; ++r) {
-        for (int n = 0; n < channels; ++n) {
+        for (int n = 0; n < outputs; ++n) {
             int sum = 0;
             for (int j = 0; j < k; ++j)
                 sum += int(std::nearbyint(rotated[r * k + j] / scale[r])) * weights[n * k + j];
             float expected = float(sum) * (scale[r] * scales[n]) + bias[n];
-            int index = r * outputs + n;
-            if (n >= outputs) {
-                const double a = expected;
-                expected = float(.5 * a * (1. + std::tanh(.7978845608028654 * (a + .044715 * a * a * a))));
-                index = rows * outputs + r * fused_outputs + (n - outputs);
-            }
-            const float got = actual[index];
+            const float got = actual[r * outputs + n];
             if (!std::isfinite(got) || std::abs(expected - got) > 2e-6f * (1.f + std::abs(expected))) {
                 std::cerr << "K=" << k << " row=" << r << " column=" << n << " expected " << expected
                           << " got " << got << '\n';
@@ -134,6 +125,45 @@ void run(cublasHandle_t handle, int k) {
             }
         }
     }
+}
+
+// Materialize FP32 GELU before rotation, as in the unfused sampling pipeline.
+__global__ void activate(float* values) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    const float a = values[i];
+    values[i] = .5f * a * (1.f + tanhf(.7978845608028654f * (a + .044715f * a * a * a)));
+}
+
+void test_gelu(cublasHandle_t handle) {
+    constexpr int n = 65, width = 8192;
+    std::vector<std::int8_t> codes(n * group), weights(width * group);
+    std::vector<float> scales(n), weights_scale(width), bias(width);
+    unsigned state = 13;
+    auto next = [&] { return state = state * 1664525u + 1013904223u; };
+    for (auto& c : codes) c = int(next() >> 24) - 128;
+    for (auto& w : weights) w = int(next() >> 24) - 128;
+    for (auto& s : scales) s = (next() >> 10) * 1e-9f;
+    for (auto& s : weights_scale) s = (next() >> 10) * 1e-9f;
+    for (auto& b : bias) b = int(next()) * 1e-10f;
+    auto x = device(codes.size(), codes.data()), w = device(weights.size(), weights.data());
+    auto sx = device(n, scales.data()), sw = device(width, weights_scale.data());
+    auto b = device(width, bias.data());
+    const pi3d::QuantizedRows input{x.get(), sx.get(), n, group};
+    auto wide = device<float>(n * width);
+    const auto bytes = pi3d::linear_workspace(n, width);
+    auto scratch = device<std::byte>(bytes);
+    pi3d::convrot_linear(handle, input, width, w.get(), sw.get(), b.get(), wide.get());
+    activate<<<n * width / group, group>>>(wide.get());
+    check(cudaGetLastError());
+    pi3d::convrot_quantize(n, width, wide.get(), scratch.get());
+    std::vector<std::byte> expected(bytes), actual(bytes);
+    check(cudaMemcpy(expected.data(), scratch.get(), bytes, cudaMemcpyDeviceToHost));
+    check(cudaMemset(scratch.get(), 0, bytes));
+    const auto packed = pi3d::convrot_gelu(handle, input, width, w.get(), sw.get(), b.get(), wide.get(),
+                                           scratch.get());
+    check(cudaMemcpy(actual.data(), packed.values, n * width, cudaMemcpyDeviceToHost));
+    check(cudaMemcpy(actual.data() + n * width, packed.scales, n * sizeof(float), cudaMemcpyDeviceToHost));
+    if (actual != expected) throw std::runtime_error("Fused GELU changed a ConvRot code or row scale");
 }
 } // namespace
 
@@ -151,6 +181,7 @@ int main() {
         std::unique_ptr<cublasContext, decltype(&cublasDestroy)> owner(h, cublasDestroy);
         for (int k : {1024, 1536, 2048, 8192})
             run(h, k);
+        test_gelu(h);
         return 0;
     } catch (const std::exception& e) {
         std::cerr << e.what() << '\n';
