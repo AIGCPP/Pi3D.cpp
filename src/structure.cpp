@@ -1,4 +1,5 @@
 #include "structure.hpp"
+#include "runtime.hpp"
 
 #include "attention.hpp"
 #include "model.hpp"
@@ -58,9 +59,8 @@ struct Plan {
         workspace = reserve(blas_workspace);
         stride = model.layers.front().pack.bytes;
         if (bytes + stride > limit)
-            throw std::runtime_error("flow inference needs at least " +
-                                     std::to_string((bytes + stride + mib - 1) / mib) +
-                                     " MiB of device arena");
+            throw BudgetExceeded("flow inference needs at least " +
+                                 std::to_string((bytes + stride + mib - 1) / mib) + " MiB of device arena");
         slots = static_cast<int>(std::min<std::size_t>(blocks, (limit - bytes) / stride));
         layers = reserve(slots * stride);
     }
@@ -217,8 +217,10 @@ class Flow {
         upload(m.shared, ptr(plan.shared));
         // Below the resident budget, the final slot streams the remaining blocks in order.
         const int resident = plan.slots == blocks ? blocks : plan.slots - 1;
-        for (int i = 0; i < resident; ++i)
+        for (int i = 0; i < resident; ++i) {
+            checkpoint();
             upload(m.layers[i].pack, ptr(plan.layers) + i * plan.stride);
+        }
         if (resident == blocks) staging.reset();
     }
 
@@ -242,6 +244,7 @@ class Flow {
         transpose(blas.handle, model.input.in, tokens, packed, h);
         global(model.input, tokens, h, x);
         for (int i = 0; i < blocks; ++i) {
+            checkpoint();
             const int slot = std::min(i, plan.slots - 1);
             auto* base = ptr(plan.layers) + slot * plan.stride;
             if (staging && slot == plan.slots - 1) upload(model.layers[i].pack, base);
@@ -287,6 +290,19 @@ void sample(Flow& flow, std::span<float> x, int steps, Stage stage) {
         const float t = i < steps / 2 ? 1000.f + delta * i : end - delta * (steps - 1 - i);
         return shifted(t / 1000.f);
     };
+    const auto phase = structure                   ? "structure"
+                       : stage == Stage::shape512  ? "shape_512"
+                       : stage == Stage::shape1024 ? "shape_1024"
+                                                   : "texture";
+    const double start = structure                   ? .04
+                         : stage == Stage::shape512  ? .15
+                         : stage == Stage::shape1024 ? .3
+                                                     : .70;
+    const double end_fraction = structure                   ? .15
+                                : stage == Stage::shape512  ? .3
+                                : stage == Stage::shape1024 ? .66
+                                                            : .9;
+    progress(phase, 0, steps, start);
     for (int i = 0; i < steps; ++i) {
         const float s = sigma(i), next = sigma(i + 1);
         flow.predict(x, s * 1000, true, std::span(pos).first(latent));
@@ -314,10 +330,16 @@ void sample(Flow& flow, std::span<float> x, int steps, Stage stage) {
                            : stage == Stage::texture  ? "texture"
                                                       : "shape 1024";
         std::cerr << label << ' ' << i + 1 << '/' << steps << '\n';
+        progress(phase, i + 1, steps, start + (end_fraction - start) * (i + 1) / steps);
     }
     finite(x, "sample");
 }
 } // namespace
+
+std::size_t structure_min_bytes(const Model& model) {
+    const Plan plan(model, structure_tokens, std::size_t(-1));
+    return plan.layers.offset + plan.stride;
+}
 
 void inspect(const std::filesystem::path& path) {
     const Weights weights(path);

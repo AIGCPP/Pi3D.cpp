@@ -84,13 +84,18 @@ void read_ranges(const fs::path& path) {
                        "empty":{"dtype":"BF16","shape":[0,2],"data_offsets":[1,1]},
                        "__metadata__":{"format":"pt"}})",
             "abc");
-    const Weights weights(path);
+    Weights weights(path);
+    check(weights.preload(2) == 2, "preload exceeded budget");
     char pair[2], scalar;
     weights.read(weights.at("a"), pair, 2);
     weights.read(weights.at("z"), &scalar, 1);
     weights.read(weights.at("empty"), nullptr, 0);
     check(std::string_view(pair, 2) == "bc" && scalar == 'a' && !weights.contains("__metadata__"),
           "out-of-order tensor data");
+    check(weights.preload(20) == 3, "preload past end of data");
+    weights.release();
+    weights.read(weights.at("a"), pair, 2);
+    check(weights.cached() == 0 && std::string_view(pair, 2) == "bc", "release invalidated weight access");
 }
 
 void malformed(const fs::path& path) {

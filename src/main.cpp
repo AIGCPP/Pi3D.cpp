@@ -1,10 +1,8 @@
 #include "cascade.hpp"
+#include "runtime.hpp"
 #include "structure.hpp"
-#include "vision.hpp"
 
-#include <cuda_runtime.h>
 #include <nlohmann/json.hpp>
-#include <unordered_map>
 
 #include <charconv>
 #include <cmath>
@@ -14,6 +12,7 @@
 
 namespace {
 constexpr const char* usage = R"(Usage:
+  pi3d --version
   pi3d probe
   pi3d image trellis|pixal MODELS_DIR IMAGE OUTPUT.glb
              [--resolution 512|1024] [--texture 1024|2048|4096] [--seed 42]
@@ -61,22 +60,13 @@ template <class T> T number(std::string_view text, T min, T max) {
 }
 
 void probe() {
-    int id = 0;
-    cudaDeviceProp device{};
-    pi3d::check(cudaGetDevice(&id));
-    pi3d::check(cudaGetDeviceProperties(&device, id));
-    // A driver can enumerate an adapter even if this build cannot run kernels on it.
-    const float input = 0;
-    auto pixel = pi3d::vision::upload({&input, 1}, 1, 1);
-    pi3d::vision::activate(pixel, pi3d::vision::Activation::sigmoid);
-    if (pixel.host()[0] != .5f) throw std::runtime_error("CUDA kernel probe failed");
-    std::size_t free, total;
-    pi3d::check(cudaMemGetInfo(&free, &total));
+    pi3d_device_info info{};
+    pi3d::probe_device(0, info);
     const nlohmann::json result{{"protocol", 1},
                                 {"cuda", true},
-                                {"device", device.name},
-                                {"vramMiB", total >> 20},
-                                {"freeMiB", free >> 20}};
+                                {"device", info.name},
+                                {"vramMiB", info.total_bytes >> 20},
+                                {"freeMiB", info.free_bytes >> 20}};
     std::cout << result.dump() << '\n';
 }
 } // namespace
@@ -84,6 +74,11 @@ void probe() {
 int main(int argc, char** argv) {
     try {
         const std::string_view command = argc > 1 ? argv[1] : "";
+        if (command == "--version" && argc == 2) {
+            std::cout << "pi3d " << PI3D_VERSION_MAJOR << '.' << PI3D_VERSION_MINOR << '.'
+                      << PI3D_VERSION_PATCH << " (ABI " << PI3D_ABI_VERSION << ")\n";
+            return 0;
+        }
         if (command == "--help") {
             std::cout << usage;
             return 0;
@@ -107,21 +102,8 @@ int main(int argc, char** argv) {
             const std::string_view family = argv[2];
             if ((saved || native) && family != "trellis" && family != "pixal")
                 throw std::invalid_argument("expected trellis or pixal");
-            std::unordered_map<std::string, std::filesystem::path*> defaults;
+            std::vector<std::pair<std::string, std::filesystem::path>> overrides;
             if (native) {
-                const std::filesystem::path root(argv[3]);
-                job.pixal = family == "pixal";
-                job.weights =
-                    root / "diffusion_models" /
-                    (job.pixal ? "pixal3d_int8_convrot.safetensors" : "trellis_2_int8_convrot.safetensors");
-                job.vae = root / "vae/trellis_2_shape_vae_bf16.safetensors";
-                job.texture_vae = root / "vae/trellis_2_texture_vae_bf16.safetensors";
-                job.vision = root / "clip_vision/dino_v3_L_naf_fp32.safetensors";
-                job.foreground = root / "background_removal/birefnet.safetensors";
-                if (job.pixal) job.camera = root / "geometry_estimation/moge_2_vitl_normal_fp16.safetensors";
-                for (auto* file :
-                     {&job.weights, &job.vae, &job.texture_vae, &job.vision, &job.foreground, &job.camera})
-                    if (!file->empty()) defaults.emplace(file->filename().string(), file);
                 job.image = argv[4];
                 if (job.image.empty()) throw std::invalid_argument("empty image path");
                 if (paint) {
@@ -155,13 +137,9 @@ int main(int argc, char** argv) {
                 } else if (native && option == "--weight") {
                     const std::string argument(argv[i + 1]);
                     const auto eq = argument.find('=');
-                    const auto name = argument.substr(0, eq);
-                    auto target = defaults.extract(name);
-                    if (eq == std::string::npos || target.empty())
+                    if (eq == std::string::npos)
                         throw std::invalid_argument("expected one override per model file");
-                    const std::filesystem::path path(argument.substr(eq + 1));
-                    if (!path.is_absolute()) throw std::invalid_argument("weight override must be absolute");
-                    *target.mapped() = path;
+                    overrides.emplace_back(argument.substr(0, eq), argument.substr(eq + 1));
                 } else if (native && option == "--texture") {
                     job.texture = number(argv[i + 1], 1024, 4096);
                     if (job.texture != 1024 && job.texture != 2048 && job.texture != 4096)
@@ -173,6 +151,7 @@ int main(int argc, char** argv) {
                 else
                     throw std::invalid_argument("unexpected mesh option: " + std::string(option));
             }
+            if (native) pi3d::set_models(job, argv[3], family == "pixal", overrides);
             if (saved)
                 pi3d::export_shape(job, family == "pixal");
             else

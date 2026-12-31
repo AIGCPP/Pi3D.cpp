@@ -1,4 +1,5 @@
 #include "decoder.hpp"
+#include "runtime.hpp"
 
 #include "ops.hpp"
 #include "vae_ops.hpp"
@@ -244,8 +245,10 @@ std::vector<Cell> decode_sparse(const Weights& vae, std::span<const Cell> cells,
         // At most eight children per parent, each with half the stage width.
         if (g.rows > (INT_MAX - threads) / (4 * width)) throw std::runtime_error("sparse grid too large");
         const auto root = prefix + ".blocks." + std::to_string(stage) + ".";
-        for (int j = 0; j < depth[stage]; ++j)
+        for (int j = 0; j < depth[stage]; ++j) {
+            checkpoint();
             convnext(ops, g, root + std::to_string(j), width);
+        }
         upsample(ops, g, root + std::to_string(depth[stage]), width, stage == 3, !values && stage == 3,
                  capture ? &(*capture)[stage] : nullptr, guide ? &(*guide)[stage] : nullptr);
         width /= 2;

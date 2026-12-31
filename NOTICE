@@ -1,0 +1,8 @@
+Pi3D.cpp
+Copyright 2026 The Pi3D.cpp Authors
+
+Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+Binary distributions include meshoptimizer, xatlas and nlohmann/json under their respective MIT licenses, and libjpeg-turbo under its bundled licenses. This software is based in part on the work of the Independent JPEG Group. License texts are in share/licenses/pi3d. Bundled CUDA packages redistribute the CUDA runtime, cuBLAS and cuBLASLt under NVIDIA's CUDA Toolkit EULA. The system-CUDA archives do not include those libraries.
+
+No model weights are included. Each model, including DINOv3, remains subject to its own license.

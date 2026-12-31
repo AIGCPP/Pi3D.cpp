@@ -1,4 +1,5 @@
 #include "ops.hpp"
+#include "runtime.hpp"
 
 #include <cuda_runtime.h>
 #include <stdexcept>
@@ -6,11 +7,12 @@
 
 namespace pi3d {
 void check(cudaError_t status) {
-    if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
+    if (status == cudaErrorMemoryAllocation) throw BudgetExceeded(cudaGetErrorString(status));
+    if (status != cudaSuccess) throw CudaError(cudaGetErrorString(status));
 }
 void check(cublasStatus_t status) {
     if (status != CUBLAS_STATUS_SUCCESS)
-        throw std::runtime_error(std::string("cuBLAS: ") + cublasGetStatusString(status));
+        throw CudaError(std::string("cuBLAS: ") + cublasGetStatusString(status));
 }
 
 namespace {

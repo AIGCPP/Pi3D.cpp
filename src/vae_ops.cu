@@ -1,3 +1,4 @@
+#include "runtime.hpp"
 #include "vae_ops.hpp"
 
 #include "ops.hpp"
@@ -104,8 +105,8 @@ VaeOps::~VaeOps() {
 }
 
 void VaeOps::budget_exceeded(std::size_t bytes) const {
-    throw std::runtime_error("VAE device budget exceeded: need " + std::to_string(bytes) + " bytes, " +
-                             std::to_string(remaining) + " available of " + std::to_string(limit));
+    throw BudgetExceeded("VAE device budget exceeded: need " + std::to_string(bytes) + " bytes, " +
+                         std::to_string(remaining) + " available of " + std::to_string(limit));
 }
 
 void* VaeOps::reserve(std::size_t bytes) {
@@ -175,6 +176,7 @@ VaeOps::Features VaeOps::conv(const std::string& name, const float* x, int rows,
     auto patches = allocate<float>(tile * width);
     auto packed = allocate<float>(selected.offsets ? tile * co : 0);
     for (int first = 0; first < rows;) {
+        checkpoint();
         const int n = std::min(tile, rows - first);
         if (children.slots)
             sparse_patches<true><<<n, threads>>>(x, map, first, in, patches.get(), children);

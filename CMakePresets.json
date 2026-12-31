@@ -1,0 +1,27 @@
+{
+  "version": 6,
+  "configurePresets": [
+    {
+      "name": "linux-release",
+      "hidden": true,
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/${presetName}",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_CUDA_ARCHITECTURES": "75-real;80-real;89-real;90-real;120",
+        "PI3D_BUNDLE_CUDA": "ON",
+        "BUILD_TESTING": "ON"
+      }
+    },
+    { "name": "linux-cuda12", "inherits": "linux-release", "cacheVariables": { "PI3D_CUDA_MAJOR": "12" } },
+    { "name": "linux-cuda13", "inherits": "linux-release", "cacheVariables": { "PI3D_CUDA_MAJOR": "13" } }
+  ],
+  "buildPresets": [
+    { "name": "linux-cuda12", "configurePreset": "linux-cuda12" },
+    { "name": "linux-cuda13", "configurePreset": "linux-cuda13" }
+  ],
+  "testPresets": [
+    { "name": "linux-cuda12", "configurePreset": "linux-cuda12", "filter": { "exclude": { "label": "gpu" } }, "output": { "outputOnFailure": true } },
+    { "name": "linux-cuda13", "configurePreset": "linux-cuda13", "filter": { "exclude": { "label": "gpu" } }, "output": { "outputOnFailure": true } }
+  ]
+}

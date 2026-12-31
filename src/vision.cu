@@ -1,3 +1,4 @@
+#include "runtime.hpp"
 #include "vision.hpp"
 
 #include <algorithm>
@@ -26,8 +27,8 @@ std::size_t available() {
 template <class T> T* device(std::size_t count) {
     const auto bytes = count * sizeof(T);
     if (bytes > available())
-        throw std::runtime_error("Vision device budget exceeded: need " + std::to_string(bytes) + " bytes, " +
-                                 std::to_string(available()) + " available");
+        throw BudgetExceeded("Vision device budget exceeded: need " + std::to_string(bytes) + " bytes, " +
+                             std::to_string(available()) + " available");
     T* ptr = nullptr;
     check(cudaMalloc(&ptr, bytes));
     live_bytes += bytes;
@@ -297,6 +298,7 @@ Net::~Net() {
 }
 
 Map Net::param(const std::string& key, const std::vector<std::size_t>& shape) const {
+    checkpoint();
     const auto& t = file.at(key);
     if (t.shape != shape) throw std::runtime_error("Unexpected vision tensor shape: " + key);
     if (t.dtype != "F32" && t.dtype != "F16" && t.dtype != "BF16")

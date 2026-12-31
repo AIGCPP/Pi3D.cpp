@@ -1,4 +1,5 @@
 #include "shading.hpp"
+#include "runtime.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -294,8 +295,8 @@ void shade(const Atlas& atlas, const Mesh& high, std::span<const Texel> samples,
 
     constexpr std::size_t batch = 128;
     std::atomic<std::size_t> next{0};
-    auto work = [&] {
-        for (;;) {
+    auto work = [&, control = active] {
+        while (!control.stop || !control.stop(control.state)) {
             const auto begin = next.fetch_add(batch, std::memory_order_relaxed);
             if (begin >= samples.size()) return;
             const auto end = std::min(begin + batch, samples.size());
@@ -309,5 +310,7 @@ void shade(const Atlas& atlas, const Mesh& high, std::span<const Texel> samples,
     for (std::size_t i = 1; i < count; ++i)
         pool.emplace_back(work);
     work();
+    pool.clear();
+    checkpoint();
 }
 } // namespace pi3d
