@@ -348,6 +348,21 @@ void upsample(VaeOps &ops, Grid &g, const std::string &name, int width, bool las
     auto skip = ops.allocate<float>(count);
     gather<<<blocks(count), threads>>>(count, width / 8, slots.get(), g.x.get(), skip.get());
     check(cudaGetLastError());
+    // Near the limit the full feature tables fit but cuBLAS would see shorter patch products.
+    // Park just the skip until both convolutions finish if that restores the original tiling.
+    const auto first_full = first_peak + (std::min<std::size_t>(rows, VaeOps::patch_rows(width)) - 1) *
+                                            (27 * width + out * 8) * sizeof(float);
+    const auto second_full = second_peak + (std::min<std::size_t>(next, VaeOps::patch_rows(out)) - 1) *
+                                              27 * out * sizeof(float);
+    const auto room = ops.available() + skip_bytes;
+    const auto second_room = room + freed + old_indices;
+    std::unique_ptr<float[]> parked;
+    if ((first_full > room || second_full > second_room) && first_full <= room + skip_bytes &&
+        second_full <= second_room + skip_bytes) {
+        parked = std::make_unique_for_overwrite<float[]>(count);
+        check(cudaMemcpy(parked.get(), skip.get(), skip_bytes, cudaMemcpyDeviceToHost));
+        skip.reset();
+    }
     ops.norm(name + ".norm1", g.x.get(), rows, width, 1e-6f, true);
     auto h =
         ops.conv(name + ".conv1", g.x.get(), rows, width, out * 8, 0, g.map.get(), {next, offsets.get()});
@@ -363,6 +378,11 @@ void upsample(VaeOps &ops, Grid &g, const std::string &name, int width, bool las
     }
     ops.norm("", h.get(), next, out, 1e-6f, true);
     g.x = ops.conv(name + ".conv2", h.get(), next, out, out, 0, g.map.get(), {}, children);
+    if (parked) {
+        h.reset();
+        skip = ops.allocate<float>(count);
+        check(cudaMemcpy(skip.get(), parked.get(), skip_bytes, cudaMemcpyHostToDevice));
+    }
     add_skip<<<blocks(next * out), threads>>>(next * out, g.x.get(), skip.get());
     check(cudaGetLastError());
 }

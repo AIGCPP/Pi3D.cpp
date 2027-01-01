@@ -38,6 +38,7 @@ class VaeOps {
         const int* offsets;
     };
     Buffer<int> refine_map(int rows, const int* parents, Refinement children);
+    static std::size_t patch_rows(int in);
     // A null map selects a dense grid [side,side,side], otherwise map is device [rows,27], -1 for holes.
     // Dense weights: [out,in,3,3,3]; sparse: [out,3,3,3,in]. Input names exclude .weight/.bias.
     Features conv(const std::string& name, const float* x, int rows, int in, int out, int side,

@@ -213,6 +213,10 @@ VaeOps::Buffer<int> VaeOps::refine_map(int rows, const int* parents, Refinement 
     return map;
 }
 
+std::size_t VaeOps::patch_rows(int in) {
+    return std::max<std::size_t>(1, 96 * mib / (27 * in * sizeof(float)));
+}
+
 VaeOps::Features VaeOps::conv(const std::string& name, const float* x, int rows, int in, int out, int side,
                               const int* map, Selection selected, Refinement children) {
     return convolve(name, x, rows, in, out, side, map, selected, children, {});
@@ -242,9 +246,8 @@ VaeOps::Features VaeOps::convolve(const std::string& name, const float* x, int r
     const int width = 27 * in;
     // Keep the original patch tiling; the packed output is extra scratch, not part of the 96 MiB.
     const auto row_bytes = (width + (selected.offsets ? co : 0)) * sizeof(float);
-    const auto patch_rows = std::max<std::size_t>(1, 96 * mib / (width * sizeof(float)));
     // Streaming must fit the full tile: reducing the GEMM dimensions can change rounding.
-    const auto capacity = emit ? patch_rows : std::min(remaining / row_bytes, patch_rows);
+    const auto capacity = emit ? patch_rows(in) : std::min(remaining / row_bytes, patch_rows(in));
     if (!capacity) budget_exceeded(row_bytes);
     const int tile = static_cast<int>(std::min<std::size_t>(capacity, rows));
     if (tile > (INT_MAX - threads + 1) / out)
