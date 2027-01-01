@@ -75,6 +75,11 @@ records which children actually survived each shape subdivision. Texture decodin
 children instead of thresholding predictions again. A matching cell count alone would not keep color
 attached to the right surface.
 
+If the next subdivision would leave too little room for both convolution outputs, the decoder keeps
+sparse features in pageable host RAM. It transfers only the distinct source rows needed by each
+patch tile, in the original neighbor order. The last pass projects each tile directly into the host
+field. Compare the subdivision masks and decoded field, not just the upstream latent samples.
+
 The [dual mesh](src/geometry/dual.cpp) can have cracks and inconsistent winding. The [surface pass](src/geometry/surface.cpp)
 finds the exterior without trusting face orientation. The [exporter](src/geometry/glb.cpp) simplifies a
 copy for UV mapping and keeps the detailed surface for occlusion and tangent-space normals. UV seams
