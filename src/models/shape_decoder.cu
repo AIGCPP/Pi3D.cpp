@@ -302,6 +302,7 @@ void upsample(VaeOps &ops, Grid &g, const std::string &name, int width, bool las
     }
     auto offsets = ops.allocate<int>(rows * 8 + 2);
     const int next = compact(ops, rows * 8, logits.get(), masks.get(), offsets.get());
+    if (!last && next > (INT_MAX - threads) / 27) throw std::runtime_error("sparse grid too large");
     if (capture) {
         // The scan consumed the logits. Reuse their storage to transfer just one byte per parent.
         auto* bits = reinterpret_cast<std::uint8_t*>(logits.get());
@@ -323,17 +324,21 @@ void upsample(VaeOps &ops, Grid &g, const std::string &name, int width, bool las
     if (stop) return;
 
     // Plan before normalizing x: both the skip and the streamed path need its original values.
-    // The packed product uses at most 96 MiB of patches plus 4/27 as much packed scratch.
+    // Resident convolution can shrink to one patch. Keep that path when a small grid fits
+    // alongside the 432 MiB first filter but a full streamed tile would not.
     const auto features = std::size_t(next) * out;
     const auto skip_bytes = features / 4 * sizeof(float);
-    const auto first_peak = features * sizeof(float) + skip_bytes +
-                            std::size_t(out * 8) * (27 * width + 1) * sizeof(float) + (111u << 20);
+    const auto first_peak =
+        (features + std::size_t(out * 8) * (27 * width + 1) + 27 * width + out * 8) * sizeof(float) +
+        skip_bytes;
     const auto freed = std::size_t(rows) * width * sizeof(float);
     const auto map_bytes = last ? 0 : std::size_t(next) * 27 * sizeof(int);
-    const auto second_peak = 2 * features * sizeof(float) + skip_bytes + map_bytes +
-                             std::size_t(out) * (27 * out + 1) * sizeof(float) + (96u << 20);
+    const auto old_indices = last ? 0 : (std::size_t(rows) * (27 + 8) + 2 + next) * sizeof(int);
+    const auto refine_peak = features * sizeof(float) + skip_bytes + map_bytes;
+    const auto second_peak =
+        refine_peak + (features + std::size_t(out) * (27 * out + 1) + 27 * out) * sizeof(float);
     if (g.host || features > INT_MAX - threads || first_peak > ops.available() ||
-        second_peak > ops.available() + freed) {
+        refine_peak > ops.available() + freed || second_peak > ops.available() + freed + old_indices) {
         stream_upsample(ops, g, name, rows, width, {slots.get(), offsets.get()}, space,
                         last ? values : nullptr);
         return;
@@ -381,8 +386,6 @@ std::vector<Cell> decode_sparse(const Weights& vae, std::span<const Cell> cells,
         if (guide && (*guide)[stage].size() != std::size_t(g.rows))
             throw std::invalid_argument("texture guide parent count mismatch at stage " +
                                         std::to_string(stage));
-        // Slots, scan offsets and 27-tap maps are still indexed by int. Feature tables use size_t.
-        if (g.rows > (INT_MAX - threads) / 27) throw std::runtime_error("sparse grid too large");
         const auto root = prefix + ".blocks." + std::to_string(stage) + ".";
         for (int j = 0; j < depth[stage]; ++j) {
             checkpoint();
