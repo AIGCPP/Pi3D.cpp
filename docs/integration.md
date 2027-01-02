@@ -63,6 +63,8 @@ These measurements do not establish that either job fits a physical 3 GiB GPU.
 
 **VRAM budgets.** Start with `vram_budget_bytes: 0` (automatic). For a shared GPU, convert a MiB setting to bytes by multiplying by 1,048,576. The budget covers engine allocations, not the CUDA context or library allocations. `check` leaves 256 MiB of free memory aside and applies any lower budget. It checks the structure pass, not the peak: later sparse passes and decoding depend on the generated geometry.
 
+A tight cap can move [sparse decoder features](../ARCHITECTURE.md#shape-repainting-and-export) to host RAM without reducing the resolution. Large shapes can then need several extra GiB of host RAM and take longer to decode. This memory is separate from the optional `preload` cache. Cell indices, weights and working tiles still need to fit on the GPU.
+
 ## Picking the build: cu12 or cu13
 
 Choose `cu13` for a driver compatible with the CUDA 13.3.1 build, or `cu12` for CUDA 12.8.1. Prefer the full archive, as PiCreation does. Choose `-system-cuda` only if the loader can already find compatible CUDA runtime, cuBLAS and cuBLASLt libraries for that major.

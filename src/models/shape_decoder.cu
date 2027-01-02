@@ -98,9 +98,46 @@ struct Grid {
     VaeOps::Buffer<Cell> cells;
     VaeOps::Buffer<int> map;
     VaeOps::Features x;
+    std::unique_ptr<float[]> host;
 };
 
-void convnext(VaeOps& ops, const Grid& g, const std::string& name, int width) {
+// The residual MLP uses 16384-row products. Keep the same tail by re-reading the last full
+// tile and committing only its new suffix; no row is added to the residual twice.
+constexpr int row_tile = 16384;
+template <class F> void stream_rows(VaeOps &ops, const float *src, int rows, int width, F apply) {
+    const int tile = std::min(rows, row_tile);
+    auto block = ops.allocate<float>(tile * width);
+    for (int first = 0; first < rows;) {
+        checkpoint();
+        const int n = std::min(tile, rows - first);
+        const int base = first - (tile - n);
+        check(cudaMemcpy(block.get(), src + std::size_t(base) * width, tile * width * sizeof(float),
+                         cudaMemcpyHostToDevice));
+        apply(base, tile, tile - n, block.get());
+        first += n;
+    }
+}
+
+void convnext(VaeOps &ops, const Grid &g, const std::string &name, int width) {
+    if (g.host) {
+        // The convolution still needs arbitrary rows of the original residual until its last patch.
+        auto hidden = std::make_unique_for_overwrite<float[]>(std::size_t(g.rows) * width);
+        ops.stream_conv(name + ".conv", g.host.get(), g.rows, width, width, g.map.get(), {}, {},
+                        [&](int first, int n, float *block) {
+                            ops.norm(name + ".norm", block, n, width, 1e-6f);
+                            check(cudaMemcpy(hidden.get() + std::size_t(first) * width, block,
+                                             n * width * sizeof(float), cudaMemcpyDeviceToHost));
+                        });
+        auto dst = ops.allocate<float>(std::min(g.rows, row_tile) * width);
+        stream_rows(ops, hidden.get(), g.rows, width, [&](int base, int tile, int overlap, float *block) {
+            auto *residual = g.host.get() + std::size_t(base) * width;
+            check(cudaMemcpy(dst.get(), residual, tile * width * sizeof(float), cudaMemcpyHostToDevice));
+            ops.residual_mlp(name + ".mlp", block, dst.get(), tile, width);
+            check(cudaMemcpy(residual + overlap * width, dst.get() + overlap * width,
+                             (tile - overlap) * width * sizeof(float), cudaMemcpyDeviceToHost));
+        });
+        return;
+    }
     auto h = ops.conv(name + ".conv", g.x.get(), g.rows, width, width, 0, g.map.get());
     ops.norm(name + ".norm", h.get(), g.rows, width, 1e-6f);
     ops.residual_mlp(name + ".mlp", h.get(), g.x.get(), g.rows, width);
@@ -169,17 +206,103 @@ __global__ void add_skip(int count, float* out, const float* skip) {
 
 using Masks = Subdivision::value_type;
 
-void upsample(VaeOps& ops, Grid& g, const std::string& name, int width, bool last, bool stop, Masks* capture,
-              const Masks* guide) {
+// Only the sparse feature tables spill to pageable RAM. Keep maps, scans and products on the
+// device. Consume the last convolution immediately: its full output can itself exceed 8 GiB.
+void stream_upsample(VaeOps &ops, Grid &g, const std::string &name, int rows, int width,
+                     VaeOps::Refinement children, const LatentSpace &space, std::vector<float> *output) {
+    const int next = g.rows, out = width / 2;
+    auto parents = std::move(g.host);
+    const auto size = std::size_t(rows) * width;
+    if (!parents) {
+        parents = std::make_unique_for_overwrite<float[]>(size);
+        check(cudaMemcpy(parents.get(), g.x.get(), size * sizeof(float), cudaMemcpyDeviceToHost));
+        g.x.reset();
+    }
+    auto normalized = std::make_unique_for_overwrite<float[]>(size);
+    stream_rows(ops, parents.get(), rows, width, [&](int base, int tile, int overlap, float *block) {
+        ops.norm(name + ".norm1", block, tile, width, 1e-6f, true);
+        check(cudaMemcpy(normalized.get() + std::size_t(base + overlap) * width, block + overlap * width,
+                         (tile - overlap) * width * sizeof(float), cudaMemcpyDeviceToHost));
+    });
+    const auto count = std::size_t(next) * out;
+    auto hidden = std::make_unique_for_overwrite<float[]>(count);
+    ops.stream_conv(name + ".conv1", normalized.get(), rows, width, out * 8, g.map.get(),
+                    {next, children.offsets}, {}, [&](int first, int n, float *block) {
+                        ops.norm("", block, n, out, 1e-6f, true);
+                        check(cudaMemcpy(hidden.get() + std::size_t(first) * out, block,
+                                         n * out * sizeof(float), cudaMemcpyDeviceToHost));
+                    });
+    normalized.reset();
+    if (output) {
+        output->resize(std::size_t(next) * space.outputs);
+    } else {
+        g.map = ops.refine_map(next, g.map.get(), children);
+        g.host = std::make_unique_for_overwrite<float[]>(count);
+    }
+    // Fetch only the unnormalized parent channels selected by this batch's subdivision slots.
+    std::vector<int> slots;
+    std::vector<float> skip;
+    const int slice = width / 8;
+    VaeOps::Features device_skip;
+    const std::string head = std::string(space.prefix) + ".output_layer";
+    ops.stream_conv(
+        name + ".conv2", hidden.get(), next, out, out, g.map.get(), {},
+        output ? children : VaeOps::Refinement{}, [&](int first, int n, float *block) {
+            if (int(slots.size()) < n) {
+                slots.resize(n);
+                skip.resize(n * slice);
+                device_skip = ops.allocate<float>(skip.size());
+            }
+            check(cudaMemcpy(slots.data(), children.slots + first, n * sizeof(int), cudaMemcpyDeviceToHost));
+            for (int i = 0; i < n; ++i)
+                std::copy_n(parents.get() + std::size_t(slots[i]) * slice, slice, skip.data() + i * slice);
+            check(cudaMemcpy(device_skip.get(), skip.data(), n * slice * sizeof(float),
+                             cudaMemcpyHostToDevice));
+            add_skip<<<blocks(n * out), threads>>>(n * out, block, device_skip.get());
+            check(cudaGetLastError());
+            if (!output) {
+                check(cudaMemcpy(g.host.get() + std::size_t(first) * out, block, n * out * sizeof(float),
+                                 cudaMemcpyDeviceToHost));
+                return;
+            }
+            ops.norm("", block, n, out, 1e-5f);
+            // A short final projection can select a different reduction in cuBLAS. Keep the
+            // first tile's product shape and discard the padding, never any live cells.
+            const int tile = static_cast<int>(slots.size());
+            VaeOps::Features padded;
+            if (n < tile) {
+                padded = ops.allocate<float>(tile * out);
+                check(cudaMemcpy(padded.get(), block, n * out * sizeof(float), cudaMemcpyDeviceToDevice));
+                check(cudaMemset(padded.get() + n * out, 0, (tile - n) * out * sizeof(float)));
+                block = padded.get();
+            }
+            auto logits = ops.linear(head, block, tile, out, space.outputs);
+            check(cudaMemcpy(output->data() + std::size_t(first) * space.outputs, logits.get(),
+                             n * space.outputs * sizeof(float), cudaMemcpyDeviceToHost));
+        });
+}
+
+void upsample(VaeOps &ops, Grid &g, const std::string &name, int width, bool last, std::vector<float> *values,
+              const LatentSpace &space, Masks *capture, const Masks *guide) {
+    const bool stop = last && !values;
     const int rows = g.rows, out = width / 2;
     VaeOps::Features logits;
     VaeOps::Buffer<std::uint8_t> masks;
-    if (guide)
+    if (guide) {
         masks = upload<std::uint8_t>(ops, *guide);
-    else
+    } else if (g.host) {
+        logits = ops.allocate<float>(rows * 8);
+        stream_rows(ops, g.host.get(), rows, width, [&](int base, int tile, int overlap, float* block) {
+            auto part = ops.linear(name + ".to_subdiv", block, tile, width, 8);
+            check(cudaMemcpy(logits.get() + (base + overlap) * 8, part.get() + overlap * 8,
+                             (tile - overlap) * 8 * sizeof(float), cudaMemcpyDeviceToDevice));
+        });
+    } else {
         logits = ops.linear(name + ".to_subdiv", g.x.get(), rows, width, 8);
+    }
     auto offsets = ops.allocate<int>(rows * 8 + 2);
     const int next = compact(ops, rows * 8, logits.get(), masks.get(), offsets.get());
+    if (!last && next > (INT_MAX - threads) / 27) throw std::runtime_error("sparse grid too large");
     if (capture) {
         // The scan consumed the logits. Reuse their storage to transfer just one byte per parent.
         auto* bits = reinterpret_cast<std::uint8_t*>(logits.get());
@@ -200,10 +323,46 @@ void upsample(VaeOps& ops, Grid& g, const std::string& name, int width, bool las
     g.rows = next;
     if (stop) return;
 
+    // Plan before normalizing x: both the skip and the streamed path need its original values.
+    // Resident convolution can shrink to one patch. Keep that path when a small grid fits
+    // alongside the 432 MiB first filter but a full streamed tile would not.
+    const auto features = std::size_t(next) * out;
+    const auto skip_bytes = features / 4 * sizeof(float);
+    const auto first_peak =
+        (features + std::size_t(out * 8) * (27 * width + 1) + 27 * width + out * 8) * sizeof(float) +
+        skip_bytes;
+    const auto freed = std::size_t(rows) * width * sizeof(float);
+    const auto map_bytes = last ? 0 : std::size_t(next) * 27 * sizeof(int);
+    const auto old_indices = last ? 0 : (std::size_t(rows) * (27 + 8) + 2 + next) * sizeof(int);
+    const auto refine_peak = features * sizeof(float) + skip_bytes + map_bytes;
+    const auto second_peak =
+        refine_peak + (features + std::size_t(out) * (27 * out + 1) + 27 * out) * sizeof(float);
+    if (g.host || features > INT_MAX - threads || first_peak > ops.available() ||
+        refine_peak > ops.available() + freed || second_peak > ops.available() + freed + old_indices) {
+        stream_upsample(ops, g, name, rows, width, {slots.get(), offsets.get()}, space,
+                        last ? values : nullptr);
+        return;
+    }
+
     const int count = next * (width / 8);
     auto skip = ops.allocate<float>(count);
     gather<<<blocks(count), threads>>>(count, width / 8, slots.get(), g.x.get(), skip.get());
     check(cudaGetLastError());
+    // Near the limit the full feature tables fit but cuBLAS would see shorter patch products.
+    // Park just the skip until both convolutions finish if that restores the original tiling.
+    const auto first_full = first_peak + (std::min<std::size_t>(rows, VaeOps::patch_rows(width)) - 1) *
+                                            (27 * width + out * 8) * sizeof(float);
+    const auto second_full = second_peak + (std::min<std::size_t>(next, VaeOps::patch_rows(out)) - 1) *
+                                              27 * out * sizeof(float);
+    const auto room = ops.available() + skip_bytes;
+    const auto second_room = room + freed + old_indices;
+    std::unique_ptr<float[]> parked;
+    if ((first_full > room || second_full > second_room) && first_full <= room + skip_bytes &&
+        second_full <= second_room + skip_bytes) {
+        parked = std::make_unique_for_overwrite<float[]>(count);
+        check(cudaMemcpy(parked.get(), skip.get(), skip_bytes, cudaMemcpyDeviceToHost));
+        skip.reset();
+    }
     ops.norm(name + ".norm1", g.x.get(), rows, width, 1e-6f, true);
     auto h =
         ops.conv(name + ".conv1", g.x.get(), rows, width, out * 8, 0, g.map.get(), {next, offsets.get()});
@@ -219,6 +378,11 @@ void upsample(VaeOps& ops, Grid& g, const std::string& name, int width, bool las
     }
     ops.norm("", h.get(), next, out, 1e-6f, true);
     g.x = ops.conv(name + ".conv2", h.get(), next, out, out, 0, g.map.get(), {}, children);
+    if (parked) {
+        h.reset();
+        skip = ops.allocate<float>(count);
+        check(cudaMemcpy(skip.get(), parked.get(), skip_bytes, cudaMemcpyHostToDevice));
+    }
     add_skip<<<blocks(next * out), threads>>>(next * out, g.x.get(), skip.get());
     check(cudaGetLastError());
 }
@@ -235,21 +399,19 @@ std::vector<Cell> decode_sparse(const Weights& vae, std::span<const Cell> cells,
     VaeOps ops(vae, budget);
     const int rows = int(cells.size());
     Grid g{rows, upload(ops, cells), initial_map(ops, cells, resolution / 16),
-           from_latent(ops, samples, rows, space)};
+           from_latent(ops, samples, rows, space), {}};
     int width = 1024;
     for (int stage = 0; stage < 4; ++stage) {
         // Each scanned child count is the next stage's required parent count.
         if (guide && (*guide)[stage].size() != std::size_t(g.rows))
             throw std::invalid_argument("texture guide parent count mismatch at stage " +
                                         std::to_string(stage));
-        // At most eight children per parent, each with half the stage width.
-        if (g.rows > (INT_MAX - threads) / (4 * width)) throw std::runtime_error("sparse grid too large");
         const auto root = prefix + ".blocks." + std::to_string(stage) + ".";
         for (int j = 0; j < depth[stage]; ++j) {
             checkpoint();
             convnext(ops, g, root + std::to_string(j), width);
         }
-        upsample(ops, g, root + std::to_string(depth[stage]), width, stage == 3, !values && stage == 3,
+        upsample(ops, g, root + std::to_string(depth[stage]), width, stage == 3, values, space,
                  capture ? &(*capture)[stage] : nullptr, guide ? &(*guide)[stage] : nullptr);
         width /= 2;
     }
@@ -258,11 +420,14 @@ std::vector<Cell> decode_sparse(const Weights& vae, std::span<const Cell> cells,
     check(cudaMemcpy(result.data(), g.cells.get(), g.rows * sizeof(Cell), cudaMemcpyDeviceToHost));
     if (!values) return result;
     g.cells.reset();
-    ops.norm("", g.x.get(), g.rows, width, 1e-5f);
-    auto logits = ops.linear(prefix + ".output_layer", g.x.get(), g.rows, width, space.outputs);
-    values->resize(g.rows * space.outputs);
-    check(cudaMemcpy(values->data(), logits.get(), values->size() * sizeof(float), cudaMemcpyDeviceToHost));
-    for (float& value : *values) {
+    if (g.x) {
+        ops.norm("", g.x.get(), g.rows, width, 1e-5f);
+        auto logits = ops.linear(prefix + ".output_layer", g.x.get(), g.rows, width, space.outputs);
+        values->resize(std::size_t(g.rows) * space.outputs);
+        check(
+            cudaMemcpy(values->data(), logits.get(), values->size() * sizeof(float), cudaMemcpyDeviceToHost));
+    }
+    for (float &value : *values) {
         if (!std::isfinite(value)) throw std::runtime_error("non-finite decoded " + prefix);
         if (guide) value = std::clamp(value * .5f + .5f, 0.f, 1.f);
     }

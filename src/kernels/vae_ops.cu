@@ -6,7 +6,9 @@
 #include <algorithm>
 #include <climits>
 #include <cstdint>
+#include <cstring>
 #include <cuda_runtime.h>
+#include <optional>
 #include <stdexcept>
 
 namespace pi3d {
@@ -46,17 +48,75 @@ __device__ int child_neighbor(const int* parents, VaeOps::Refinement children, i
     const int x = (slot & 1) + tap / 9 + 1;
     const int y = ((slot >> 1) & 1) + tap / 3 % 3 + 1;
     const int z = ((slot >> 2) & 1) + tap % 3 + 1;
-    const int parent = parents[slot / 8 * 27 + x / 2 * 9 + y / 2 * 3 + z / 2];
+    const int parent = parents[std::size_t(slot / 8) * 27 + x / 2 * 9 + y / 2 * 3 + z / 2];
     if (parent < 0) return -1;
     const int child = parent * 8 + (x & 1) + 2 * (y & 1) + 4 * (z & 1);
     const int neighbor = children.offsets[child];
     return neighbor == children.offsets[child + 1] ? -1 : neighbor;
 }
 
-__global__ void refine_kernel(int count, const int* parents, VaeOps::Refinement children, int* map) {
+__global__ void refine_kernel(int first, int count, const int* parents, VaeOps::Refinement children,
+                              int* map) {
     const int i = blockIdx.x * threads + threadIdx.x;
-    if (i < count) map[i] = child_neighbor(parents, children, i / 27, i % 27);
+    if (i < count) map[i] = child_neighbor(parents, children, first + i / 27, i % 27);
 }
+
+void refine(int first, int count, const int* parents, VaeOps::Refinement children, int* map) {
+    refine_kernel<<<(count + threads - 1) / threads, threads>>>(first, count, parents, children, map);
+    check(cudaGetLastError());
+}
+
+// Remap a tile's 27-tap neighborhoods to a single contiguous upload of the referenced host rows.
+struct StreamInput {
+    VaeOps::Buffer<int> map;
+    std::unique_ptr<int[]> taps;
+    std::vector<int> index, sources;
+    std::unique_ptr<float[]> staging;
+    std::size_t capacity = 0;
+
+    StreamInput(VaeOps& ops, int rows, int tile)
+        : map(ops.allocate<int>(tile * 27)), taps(std::make_unique_for_overwrite<int[]>(tile * 27)),
+          index(rows, -1) {
+        sources.reserve(std::min(rows, tile * 27));
+    }
+
+    void upload(const float* host, std::size_t in, int first, int n, const int* neighbors,
+                VaeOps::Refinement children, float* device) {
+        const int count = n * 27;
+        if (children.slots) {
+            refine(first, count, neighbors, children, map.get());
+            neighbors = map.get();
+        } else {
+            neighbors += std::size_t(first) * 27;
+        }
+        check(cudaMemcpy(taps.get(), neighbors, count * sizeof(int), cudaMemcpyDeviceToHost));
+
+        sources.clear();
+        for (int i = 0; i < count; ++i) {
+            const int row = taps[i];
+            if (row < 0) continue;
+            if (std::size_t(row) >= index.size()) throw std::runtime_error("invalid sparse neighbor");
+            if (index[row] < 0) {
+                index[row] = static_cast<int>(sources.size());
+                sources.push_back(row);
+            }
+            taps[i] = index[row];
+        }
+        if (sources.size() > capacity) {
+            capacity = sources.size();
+            staging = std::make_unique_for_overwrite<float[]>(capacity * in);
+        }
+        for (std::size_t i = 0; i < sources.size(); ++i) {
+            const int row = sources[i];
+            std::memcpy(staging.get() + i * in, host + row * in, in * sizeof(float));
+            index[row] = -1; // Clear only the entries touched by this tile.
+        }
+        if (!sources.empty())
+            check(cudaMemcpy(device, staging.get(), sources.size() * in * sizeof(float),
+                             cudaMemcpyHostToDevice));
+        check(cudaMemcpy(map.get(), taps.get(), count * sizeof(int), cudaMemcpyHostToDevice));
+    }
+};
 
 template <bool refine, class T>
 __global__ void sparse_patches(const T* x, const int* map, int first, int in, T* patches,
@@ -76,13 +136,13 @@ __global__ void sparse_patches(const T* x, const int* map, int first, int in, T*
     }
 }
 
-__global__ void select_children(const float* packed, const int* offsets, int width, float* out) {
-    // A block owns one parent; each warp copies one selected slot into its global scan position.
+__global__ void select_children(const float* packed, const int* offsets, int width, int first, float* out) {
+    // A block owns one parent; each warp copies one selected slot relative to the output block.
     const int slot = blockIdx.x * 8 + threadIdx.x / 32;
     const int row = offsets[slot];
     if (row == offsets[slot + 1]) return;
     for (int c = threadIdx.x % 32; c < width; c += 32)
-        out[std::size_t(row) * width + c] = packed[slot * width + c];
+        out[std::size_t(row - first) * width + c] = packed[slot * width + c];
 }
 } // namespace
 
@@ -149,49 +209,94 @@ VaeOps::Features VaeOps::parameter(const std::string& name, const std::vector<st
 VaeOps::Buffer<int> VaeOps::refine_map(int rows, const int* parents, Refinement children) {
     const int count = rows * 27;
     auto map = allocate<int>(count);
-    refine_kernel<<<(count + threads - 1) / threads, threads>>>(count, parents, children, map.get());
-    check(cudaGetLastError());
+    refine(0, count, parents, children, map.get());
     return map;
+}
+
+std::size_t VaeOps::patch_rows(int in) {
+    return std::max<std::size_t>(1, 96 * mib / (27 * in * sizeof(float)));
 }
 
 VaeOps::Features VaeOps::conv(const std::string& name, const float* x, int rows, int in, int out, int side,
                               const int* map, Selection selected, Refinement children) {
+    return convolve(name, x, rows, in, out, side, map, selected, children, {});
+}
+
+void VaeOps::stream_conv(const std::string& name, const float* host, int rows, int in, int out,
+                         const int* map, Selection selected, Refinement children,
+                         const std::function<void(int, int, float*)>& emit) {
+    if (!host || !map || !emit || (children.slots && !children.offsets))
+        throw std::runtime_error("invalid streamed convolution for " + name);
+    convolve(name, host, rows, in, out, 0, map, selected, children, emit);
+}
+
+VaeOps::Features VaeOps::convolve(const std::string& name, const float* x, int rows, int in, int out,
+                                  int side, const int* map, Selection selected, Refinement children,
+                                  const std::function<void(int, int, float*)>& emit) {
     if (rows <= 0 || in <= 0 || in > INT_MAX / 27 || out <= 0 ||
         (!map && (side <= 0 || std::size_t(side) * side * side != std::size_t(rows))) ||
         (selected.offsets && (!map || out % 8 || selected.rows <= 0 || selected.rows > 8LL * rows)))
         throw std::runtime_error("invalid convolution dimensions for " + name);
     const std::size_t ci = in, co = out;
-    auto y = allocate<float>(selected.offsets ? selected.rows * (co / 8) : rows * co);
+    Features y;
+    if (!emit) y = allocate<float>(selected.offsets ? selected.rows * (co / 8) : rows * co);
     auto bias = parameter(name + ".bias", {co});
     auto w =
         map ? parameter(name + ".weight", {co, 3, 3, 3, ci}) : parameter(name + ".weight", {co, ci, 3, 3, 3});
     const int width = 27 * in;
     // Keep the original patch tiling; the packed output is extra scratch, not part of the 96 MiB.
     const auto row_bytes = (width + (selected.offsets ? co : 0)) * sizeof(float);
-    const auto patch_rows = std::max<std::size_t>(1, 96 * mib / (width * sizeof(float)));
-    const auto capacity = std::min(remaining / row_bytes, patch_rows);
+    // Streaming must fit the full tile: reducing the GEMM dimensions can change rounding.
+    const auto capacity = emit ? patch_rows(in) : std::min(remaining / row_bytes, patch_rows(in));
     if (!capacity) budget_exceeded(row_bytes);
     const int tile = static_cast<int>(std::min<std::size_t>(capacity, rows));
+    if (tile > (INT_MAX - threads + 1) / out)
+        throw std::runtime_error("invalid convolution tile dimensions for " + name);
     auto patches = allocate<float>(tile * width);
     auto packed = allocate<float>(selected.offsets ? tile * co : 0);
+    std::optional<StreamInput> stream;
+    if (emit) {
+        // Once patches have been gathered the input rows can be overwritten by this tile's output.
+        const auto inputs = std::min(rows, tile * 27) * ci;
+        const auto outputs = selected.offsets ? std::min(selected.rows, tile * 8) * (co / 8) : tile * co;
+        y = allocate<float>(std::max(inputs, outputs));
+        stream.emplace(*this, rows, tile);
+    }
+    int emitted = 0;
     for (int first = 0; first < rows;) {
         checkpoint();
         const int n = std::min(tile, rows - first);
-        if (children.slots)
+        const float* src = x;
+        const int* neighbors = map;
+        int base = first;
+        if (stream) {
+            stream->upload(x, ci, first, n, map, children, y.get());
+            src = y.get();
+            neighbors = stream->map.get();
+            base = 0;
+        }
+        if (children.slots && !stream)
             sparse_patches<true><<<n, threads>>>(x, map, first, in, patches.get(), children);
-        else if (map && in % 4 == 0 && reinterpret_cast<std::uintptr_t>(x) % alignof(float4) == 0)
-            sparse_patches<false><<<n, threads>>>(reinterpret_cast<const float4*>(x), map, first, in / 4,
-                                                  reinterpret_cast<float4*>(patches.get()), children);
-        else if (map)
-            sparse_patches<false><<<n, threads>>>(x, map, first, in, patches.get(), children);
+        else if (neighbors && in % 4 == 0 && reinterpret_cast<std::uintptr_t>(src) % alignof(float4) == 0)
+            sparse_patches<false><<<n, threads>>>(reinterpret_cast<const float4*>(src), neighbors, base,
+                                                  in / 4, reinterpret_cast<float4*>(patches.get()), children);
+        else if (neighbors)
+            sparse_patches<false><<<n, threads>>>(src, neighbors, base, in, patches.get(), children);
         else
             dense_patches<<<n, threads>>>(x, first, side, in, patches.get());
         check(cudaGetLastError());
-        float* dst = packed ? packed.get() : y.get() + first * co;
+        float* dst = packed ? packed.get() : y.get() + (emit ? 0 : first * co);
         dense(handle, n, width, out, patches.get(), w.get(), bias.get(), dst);
+        int end = first + n;
         if (packed) {
-            select_children<<<n, 8 * 32>>>(dst, selected.offsets + first * 8, out / 8, y.get());
+            const auto* offsets = selected.offsets + std::size_t(first) * 8;
+            if (emit) check(cudaMemcpy(&end, offsets + n * 8, sizeof(end), cudaMemcpyDeviceToHost));
+            select_children<<<n, 8 * 32>>>(dst, offsets, out / 8, emitted, y.get());
             check(cudaGetLastError());
+        }
+        if (emit && end > emitted) {
+            emit(emitted, end - emitted, y.get());
+            emitted = end;
         }
         first += n;
     }

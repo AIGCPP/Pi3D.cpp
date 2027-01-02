@@ -1,6 +1,7 @@
 #include "geometry/geometry.hpp"
 #include "kernels/ops.hpp"
 #include "kernels/vae_ops.hpp"
+#include "runtime/runtime.hpp"
 
 #include <algorithm>
 #include <array>
@@ -247,6 +248,85 @@ void compact_convolution(const pi3d::Weights& weights) {
     compare("compact convolution", y.get(), expected);
 }
 
+void streamed_convolution(const pi3d::Weights& weights) {
+    constexpr int mib = 1 << 20, tile = 96 * mib / (27 * parent_width * sizeof(float));
+    constexpr int rows = 3 * tile + 17;
+    std::vector<float> x(rows * parent_width);
+    std::mt19937 rng(17);
+    for (float& v : x)
+        v = static_cast<float>(rng()) / rng.max() - .5f;
+
+    // Leave holes in both grids. Several taps share a parent at the other end of the input.
+    std::vector<int> slots, offsets{0};
+    for (int slot = 0; static_cast<int>(slots.size()) < rows; ++slot) {
+        if (slot % 5 != 1) slots.push_back(slot);
+        offsets.push_back(static_cast<int>(slots.size()));
+    }
+    const int parents = slots.back() / 8 + 1;
+    offsets.resize(parents * 8 + 1, rows);
+    std::vector<int> map(parents * 27, -1);
+    for (int p = 0; p < parents; ++p) {
+        for (int k = 0; k < 27; ++k)
+            if ((p + k) % 5) map[p * 27 + k] = (parents - 1 - p + k / 9) % parents;
+        map[p * 27 + 13] = p;
+    }
+
+    // The second tile emits nothing. The third and the tail start at different nonzero scan offsets.
+    constexpr std::array masks{0x82, 0x00, 0xff, 0x19, 0x20};
+    std::vector<int> scan{0};
+    for (int r = 0; r < rows; ++r) {
+        const int mask = r / tile == 1 ? 0 : masks[r % masks.size()];
+        for (int bit = 0; bit < 8; ++bit)
+            scan.push_back(scan.back() + ((mask >> bit) & 1));
+    }
+
+    // Fit the full 96 MiB patch tile even with the resident input and output of the reference.
+    VaeOps ops(weights, 256 * mib);
+    auto coarse = upload(ops, map), codes = upload(ops, slots), prefix = upload(ops, offsets);
+    const VaeOps::Refinement children{codes.get(), prefix.get()};
+    auto direct = ops.refine_map(rows, coarse.get(), children);
+    auto selected = upload(ops, scan);
+    for (bool compact : {true, false}) {
+        const VaeOps::Selection keep = compact ? VaeOps::Selection{scan.back(), selected.get()}
+                                               : VaeOps::Selection{};
+        const int count = compact ? keep.rows : rows, width = compact ? packed_width / 8 : packed_width;
+        std::vector<std::uint32_t> expected(count * width);
+        {
+            auto input = upload(ops, x);
+            auto y = ops.conv("expand", input.get(), rows, parent_width, packed_width, 0, direct.get(), keep);
+            check(cudaMemcpy(expected.data(), y.get(), expected.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        }
+        for (bool implicit : {false, true}) {
+            std::vector<std::uint32_t> actual(expected.size());
+            int next = 0;
+            auto emit = [&](int first, int n, float* block) {
+                if (first != next || n <= 0 || n > count - next)
+                    throw std::runtime_error("streamed convolution emitted an invalid row range");
+                check(cudaMemcpy(actual.data() + first * width, block, n * width * sizeof(float),
+                                 cudaMemcpyDeviceToHost));
+                next += n;
+            };
+            auto run = [&] {
+                ops.stream_conv("expand", x.data(), rows, parent_width, packed_width,
+                                implicit ? coarse.get() : direct.get(), keep,
+                                implicit ? children : VaeOps::Refinement{}, emit);
+            };
+            if (compact && !implicit) {
+                // Enough for weights but not a full patch tile. Do not silently shrink the GEMM.
+                auto held = ops.allocate<std::byte>(192 * mib);
+                try {
+                    run();
+                    throw std::logic_error("streamed convolution exceeded the device budget");
+                } catch (const pi3d::BudgetExceeded&) {
+                }
+            }
+            run();
+            if (next != count || actual != expected)
+                throw std::runtime_error("streamed convolution differs from resident convolution");
+        }
+    }
+}
+
 void residual_mlp(const pi3d::Weights& weights) {
     constexpr int tile = 16384, rows = 2 * tile + 1;
     std::vector<float> x(2 * rows), residual(2 * rows);
@@ -362,6 +442,7 @@ int main() try {
     convolution(weights, false);
     convolution(weights, true);
     compact_convolution(weights);
+    streamed_convolution(weights);
     residual_mlp(weights);
     short_rows(weights);
     affine(weights);
