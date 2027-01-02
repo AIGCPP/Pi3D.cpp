@@ -77,8 +77,11 @@ attached to the right surface.
 
 If the next subdivision would leave too little room for both convolution outputs, the decoder keeps
 sparse features in pageable host RAM. It transfers only the distinct source rows needed by each
-patch tile, in the original neighbor order. The last pass projects each tile directly into the host
-field. Compare the subdivision masks and decoded field, not just the upstream latent samples.
+patch tile, in the original neighbor order. When both convolution workspaces fit, the last pass
+normalizes parents on demand and caches up to 1 GiB of child features in host RAM. A cache miss
+recomputes the original parent tile, including its exact tail, so eviction cannot change rounding.
+With tighter device budgets the two convolutions run separately and use more host RAM. Compare the
+subdivision masks and decoded field, not just the upstream latent samples.
 
 The [dual mesh](src/geometry/dual.cpp) can have cracks and inconsistent winding. The [surface pass](src/geometry/surface.cpp)
 finds the exterior without trusting face orientation. The [exporter](src/geometry/glb.cpp) simplifies a

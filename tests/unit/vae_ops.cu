@@ -96,6 +96,16 @@ void fixture(const fs::path& path) {
     }
     tensor("expand.weight", {packed_width, 3, 3, 3, parent_width}, packed);
     tensor("expand.bias", {packed_width}, bias);
+    tensor("last.conv1.weight", {packed_width, 3, 3, 3, parent_width}, packed);
+    tensor("last.conv1.bias", {packed_width}, bias);
+    constexpr int child = parent_width / 2;
+    std::vector<float> kernel(child * 27 * child);
+    for (int i = 0; i < static_cast<int>(kernel.size()); ++i)
+        kernel[i] = float(i % 19 - 9) / 64;
+    tensor("last.conv2.weight", {child, 3, 3, 3, child}, kernel);
+    tensor("last.conv2.bias", {child}, std::span(bias).first(child));
+    tensor("last.norm1.weight", {parent_width}, std::vector<float>(parent_width, 1.25f));
+    tensor("last.norm1.bias", {parent_width}, std::vector<float>(parent_width, -.125f));
     auto text = header.dump();
     text.append((8 - text.size() % 8) % 8, ' ');
     const std::uint64_t n = text.size();
@@ -327,6 +337,45 @@ void streamed_convolution(const pi3d::Weights& weights) {
     }
 }
 
+void streamed_final(const pi3d::Weights& weights) {
+    const int tile = static_cast<int>(VaeOps::patch_rows(parent_width)), rows = 2 * tile + 5;
+    constexpr int width = parent_width / 2;
+    std::vector<int> map(rows * 27, -1), offsets{0}, slots;
+    std::vector<float> x(rows * parent_width);
+    for (int i = 0; i < rows * parent_width; ++i)
+        x[i] = float(i * 13 % 67 - 33) / 32;
+    for (int p = 0; p < rows; ++p) {
+        // The first and last parents touch across the empty middle page.
+        map[p * 27 + 13] = p;
+        map[p * 27 + 4] = (p + rows - 1) % rows;
+        map[p * 27 + 22] = (p + 1) % rows;
+        for (int bit = 0; bit < 8; ++bit) {
+            if (p / tile != 1 && (p + bit) % 3 != 1) slots.push_back(p * 8 + bit);
+            offsets.push_back(static_cast<int>(slots.size()));
+        }
+    }
+    const int count = offsets.back();
+    VaeOps ops(weights, 512u << 20);
+    auto neighbors = upload(ops, map), codes = upload(ops, slots), prefix = upload(ops, offsets);
+    VaeOps::Refinement children{codes.get(), prefix.get()};
+    std::vector<std::uint32_t> expected(count * width), actual(count * width);
+    {
+        auto input = upload(ops, x);
+        ops.norm("last.norm1", input.get(), rows, parent_width, 1e-6f, true);
+        auto hidden = ops.conv("last.conv1", input.get(), rows, parent_width, packed_width, 0,
+                               neighbors.get(), {count, prefix.get()});
+        ops.norm("", hidden.get(), count, width, 1e-6f, true);
+        auto y = ops.conv("last.conv2", hidden.get(), count, width, width, 0, neighbors.get(), {}, children);
+        check(cudaMemcpy(expected.data(), y.get(), expected.size() * sizeof(float), cudaMemcpyDeviceToHost));
+    }
+    ops.stream_final("last", x.data(), rows, parent_width, count, neighbors.get(), children,
+                     [&](int first, int n, float* data) {
+                         check(cudaMemcpy(actual.data() + first * width, data, n * width * sizeof(float),
+                                          cudaMemcpyDeviceToHost));
+                     });
+    if (actual != expected) throw std::runtime_error("cached child features changed convolution output");
+}
+
 void residual_mlp(const pi3d::Weights& weights) {
     constexpr int tile = 16384, rows = 2 * tile + 1;
     std::vector<float> x(2 * rows), residual(2 * rows);
@@ -443,6 +492,7 @@ int main() try {
     convolution(weights, true);
     compact_convolution(weights);
     streamed_convolution(weights);
+    streamed_final(weights);
     residual_mlp(weights);
     short_rows(weights);
     affine(weights);
