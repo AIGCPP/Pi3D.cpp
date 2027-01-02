@@ -155,6 +155,28 @@ void compare_cross_workspaces(cublasHandle_t handle) {
     }
 }
 
+void long_probabilities(cublasHandle_t handle, int keys) {
+    // One unit weight per lane, then weights near exp(-18). Each rounds away when added
+    // to one, but a tree summing the small weights first would change the denominator.
+    std::vector<float> query(width), kv(2 * keys * width);
+    query[0] = 1.f;
+    kv[width] = 1.f;
+    for (int j = 256; j < keys; ++j) {
+        kv[2 * j * width] = -.1f;
+        kv[2 * j * width + 1] = 1.f;
+    }
+    auto q = upload(query), pair = upload(kv);
+    auto gq = upload(std::vector<float>(width, 1.f)), gk = upload(std::vector<float>(width, 16.f));
+    auto out = allocate(width * sizeof(float));
+    const auto bytes = pi3d::attention_workspace(1, keys);
+    auto scratch = allocate(bytes);
+    pi3d::attention(handle, q.get(), pair.get(), 1, keys, nullptr, gq.get(), gk.get(), out.get(),
+                    {scratch.get(), bytes / sizeof(float)});
+    float probability;
+    check(cudaMemcpy(&probability, out.get(), sizeof(float), cudaMemcpyDeviceToHost));
+    if (probability != 1.f / 256) throw std::runtime_error("long softmax changed summation order");
+}
+
 void run(cublasHandle_t handle, int queries, int keys, bool self) {
     auto input = random_inputs(queries, keys, self);
     if (self && queries != tokens) {
@@ -287,6 +309,8 @@ int main() {
         run(handle, 641, 12257, false);
         run(handle, 391, 16385, false);
         run(handle, 1, 16385, false);
+        for (int keys : {16385, 24576, 24577, 32768, 32769})
+            long_probabilities(handle, keys);
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;

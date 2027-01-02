@@ -115,19 +115,28 @@ template <int Items> __global__ void softmax(float* scores, int keys, int pitch,
     __shared__ Reduce::TempStorage storage;
     __shared__ float peak, reciprocal;
     float* row = score_row(scores, pitch, rows);
+    // Preserve the per-lane scan of softmax_long for rows that used to spill to the score
+    // tile. CUB's array reduction can regroup small weights and change the next INT8 codes.
+    constexpr bool scan = Items > 64;
     float values[Items];
+    float high = -CUDART_INF_F;
 #pragma unroll
     for (int i = 0; i < Items; ++i) {
         const int j = threadIdx.x + i * threads;
         values[i] = j < keys ? row[j] : -CUDART_INF_F;
+        if constexpr (scan) high = fmaxf(high, values[i]);
     }
-    const float maximum = Reduce(storage).Reduce(values, Maximum{});
+    const float maximum = scan ? Reduce(storage).Reduce(high, Maximum{})
+                               : Reduce(storage).Reduce(values, Maximum{});
     if (threadIdx.x == 0) peak = maximum;
     __syncthreads();
+    float subtotal = 0.f;
 #pragma unroll
-    for (int i = 0; i < Items; ++i)
+    for (int i = 0; i < Items; ++i) {
         values[i] = expf(values[i] - peak);
-    const float sum = Reduce(storage).Sum(values);
+        if constexpr (scan) subtotal += values[i];
+    }
+    const float sum = scan ? Reduce(storage).Sum(subtotal) : Reduce(storage).Sum(values);
     if (threadIdx.x == 0) reciprocal = 1.0f / sum;
     __syncthreads();
 #pragma unroll
@@ -305,6 +314,10 @@ void attention(cublasHandle_t handle, float* query, float* key_value, int query_
                 softmax<32><<<grid, threads, 0, stream>>>(part, context_tokens, pitch, rows);
             else if (context_tokens <= 64 * threads)
                 softmax<64><<<grid, threads, 0, stream>>>(part, context_tokens, pitch, rows);
+            else if (context_tokens <= 96 * threads)
+                softmax<96><<<grid, threads, 0, stream>>>(part, context_tokens, pitch, rows);
+            else if (context_tokens <= 128 * threads)
+                softmax<128><<<grid, threads, 0, stream>>>(part, context_tokens, pitch, rows);
             else
                 softmax_long<<<grid, threads, 0, stream>>>(part, context_tokens, pitch, rows);
             check(cudaGetLastError(), "attention softmax");
